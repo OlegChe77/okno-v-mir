@@ -504,9 +504,13 @@ class Health:
     def _probe_once(self, it, headers):
         """(ok, kind, стоит ли повторить): повтор — только если источник ответил отказом 403/429/5xx."""
         ok, kind = False, ""
+        ck = site_session(it["u"])
+        if ck:
+            headers = dict(headers, Cookie=ck)
         try:
             req = urllib.request.Request(viewcams.resolve(it["u"]), headers=headers)
-            with urllib.request.urlopen(req, timeout=8, context=SSL_LAX) as r:
+            # rostv.app отдаёт мастер-плейлист через свой прокси, бывает дольше 8 с
+            with urllib.request.urlopen(req, timeout=15 if ck else 8, context=SSL_LAX) as r:
                 head = r.read(4096)
                 if head[:2] == GZIP_MAGIC:
                     head = gunzip_partial(head)
@@ -521,13 +525,16 @@ class Health:
                 else:
                     ok = len(head) > 0
         except urllib.error.HTTPError as e:
+            if e.code == 404 and ck:  # сессия сайта исчерпала лимит каналов: повтор с новой
+                site_session(it["u"], stale=ck)
+                return False, "", 404
             return False, "", e.code if e.code in (403, 429, 500, 502, 503) else 0
         except ConnectionResetError:  # в т.ч. RemoteDisconnected: bl.rutube.ru рвёт часть соединений при пачке запросов
             return False, "", 1
         except urllib.error.URLError as e:
-            return False, "", 1 if isinstance(e.reason, ConnectionResetError) else 0
-        except Exception:
-            return False, "", False
+            return False, "", 1 if isinstance(e.reason, ConnectionResetError) or ck else 0
+        except Exception:  # в т.ч. таймаут; у сайтов с сессией (rostv.app) — повторяем
+            return False, "", 1 if ck else False
         return ok, kind, False
 
     def run(self, items):
@@ -657,8 +664,58 @@ POOL = ConnPool()
 PATH_SAFE = "/%:@!$&'()*+,;=~-._?[]"
 
 
+# Сайты, где адрес потока постоянный, но отвечает (иначе 404) только с cookie сессии, которую сайт
+# ставит при заходе на любую страницу канала. Хост: (начало пути потоков, страница для получения сессии).
+SESSION_SITES = {"rostv.app": ("/chan/", "https://rostv.app/fx")}
+SESSION_TTL = 15 * 60  # PHP-сессия по умолчанию живёт ~24 мин без обращений
+SESSION_FAIL_TTL = 20  # страница сессии не ответила: пробуем снова не раньше чем через столько секунд
+# rostv.app: одна сессия отдаёт ~34 разных канала, дальше 404 (повтор того же канала не считается) —
+# на 404 берём новую сессию (upstream_open, проверка ссылок).
+_SESS = {}
+_SESS_LOCK = threading.Lock()
+
+
+def site_session(url, stale=None):
+    """Cookie сессии для потока такого сайта (или None, если адрес не из SESSION_SITES или сессии нет).
+    stale — cookie, на которую сайт ответил 404: новая сессия берётся, только если она всё ещё текущая
+    (иначе пачка одновременных 404 заводила бы по сессии на каждый запрос)."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    site = SESSION_SITES.get(host)
+    if not site or not parts.path.startswith(site[0]):
+        return None
+    with _SESS_LOCK:
+        c = _SESS.get(host)
+        if c and (not stale or c[0] != stale) \
+                and time.time() - c[1] < (SESSION_TTL if c[0] else SESSION_FAIL_TTL):
+            return c[0] or None
+        val = ""
+        try:
+            req = urllib.request.Request(site[1], headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=10, context=SSL_LAX) as r:
+                r.read()
+                val = "; ".join(h.split(";", 1)[0] for h in (r.headers.get_all("Set-Cookie") or []))
+        except Exception:
+            pass
+        _SESS[host] = (val, time.time())
+        return val or None
+
+
 def upstream_open(url, headers, timeout=15, redirects=5):
-    """GET с keep-alive и ручными редиректами. Коды 4xx/5xx отдаём как есть."""
+    """GET с keep-alive и ручными редиректами. Коды 4xx/5xx отдаём как есть.
+    Для сайтов из SESSION_SITES подставляет cookie сессии; на 404 берёт новую сессию и повторяет."""
+    ck = site_session(url)
+    if not ck:
+        return _upstream_open(url, headers, timeout, redirects)
+    up = _upstream_open(url, dict(headers, Cookie=ck), timeout, redirects)
+    if up.status != 404:
+        return up
+    up.release()
+    ck = site_session(url, stale=ck)
+    return _upstream_open(url, dict(headers, Cookie=ck) if ck else headers, timeout, redirects)
+
+
+def _upstream_open(url, headers, timeout=15, redirects=5):
     for _ in range(redirects + 1):
         parts = urllib.parse.urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:

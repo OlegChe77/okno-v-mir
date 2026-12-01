@@ -61,6 +61,10 @@ RU_LISTS = [
     ("THEMMMINAT XXX", "ru_themm_xxx.m3u", GH + "THEMMMINAT/xxx-IPTV/HEAD/XXX.m3u", "", True, None),
     ("Izanami1618 +18", "ru_izanami_18.m3u", GH + "Izanami1618/AdultChannels/HEAD/%2B18%20Channels", "", True, None),
 ]
+# rostv.app: rostv.json — [название, tvg-id, номер(, страна — по умолчанию RU)]. Номер — из `var streamUrl`
+# на странице rostv.app/<канал>; название — как у группы этого канала в каталоге (для склейки в merge).
+SRC_ROSTV = "rostv.app"
+PRIORITY_SRC = {SRC_ROSTV}  # варианты этих источников — первыми среди запасных, даже если запасных уже MAX_ALT
 CINERAMA_MIRRORS = ("stream1.cinerama.uz", "cache1.cinerama.uz", "stream2.cinerama.uz")
 # Группы 18+ в любом из этих списков (Karnei4: «#EXTGRP:Для взрослых»): помечаем 18+, страну по умолчанию не ставим
 RU_ADULT_GRP = re.compile(r"для взрослых|эроти|18\s*\+|xxx|adult", re.I)
@@ -397,6 +401,20 @@ def load_tv(cached, name_to_code, code_to_name, log=log_noop):
     except Exception as e:
         log("ТВ: свои списки:", e)
 
+    # 9. rostv.app — постоянные адреса каналов (поток beetv.kz, до 1080p); отвечают только с cookie сессии
+    # сайта, её подставляет прокси (server.SESSION_SITES). После всех списков: в уже известном канале основная
+    # ссылка (по ней хранится избранное) не меняется, а rostv встаёт первым запасным (PRIORITY_SRC в _absorb).
+    try:
+        n0 = len(items)
+        with open(os.path.join(ROOT, "rostv.json"), encoding="utf-8") as f:
+            for n, tid, num, *c in json.load(f):
+                c = c[0] if c else "RU"
+                push({"n": n, "id": tid, "u": f"https://rostv.app/chan/{num}.m3u8", "x": "hls",
+                      "grp": code_to_name.get(c, "")}, SRC_ROSTV, c)
+        log(f"ТВ: {SRC_ROSTV} — {len(items) - n0}")
+    except Exception as e:
+        log("ТВ:", SRC_ROSTV, "не загрузился:", e)
+
     # Зеркала cinerama.uz: списки дают только stream8 (его блокирует /blocked/), а stream1/cache1/stream2
     # отдают те же номера каналов. Зеркала идут перед оригиналом: первым пробуется рабочий.
     mirrored = []
@@ -552,6 +570,10 @@ def _absorb(target, it):
     for v in [_variant(it)] + list(it.get("alt", [])):
         if v["u"] in known:
             _add_sources(known[v["u"]], v["s"])
+        elif PRIORITY_SRC & set(v["s"]):  # рабочий постоянный адрес — первым запасным, лишний с конца
+            target.setdefault("alt", []).insert(0, v)
+            del target["alt"][MAX_ALT:]
+            known[v["u"]] = v["s"]
         elif len(target.setdefault("alt", [])) < MAX_ALT:
             target["alt"].append(v)
             known[v["u"]] = v["s"]
