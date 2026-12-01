@@ -468,7 +468,13 @@ function vlist(it) {
   }
   return it._v;
 }
-const vDead = v => !!(dead[v.u] && Date.now() - dead[v.u] < DAY) || health.dv.has(v.id + ":" + v.vi);
+// Отметка «не ответил» из localStorage (живёт сутки) не перебивает свежую проверку сервера: если сервер считает
+// вариант рабочим (pref), его пробуем, пока он не подвёл в этом сеансе. Иначе одна неудача (например, тайм-аут,
+// пока rostv.app выдавал сессию) на сутки прятала единственный рабочий вариант и канал сразу перелистывался.
+const vouched = v => health.ok.has(v.id) && (health.pref[v.id] ?? 0) === v.vi && vStat[v.id + ":" + v.vi] !== "bad";
+const vDead = v => health.dv.has(v.id + ":" + v.vi) || (!!(dead[v.u] && Date.now() - dead[v.u] < DAY) && !vouched(v));
+// Сайты с сессией (rostv.app): первый плейлист идёт после получения cookie, бывает дольше 8 с
+const slowSrc = v => /^https:\/\/rostv\.app\//.test(v.u);
 // Пока программа открыта: на каком варианте у канала пошло видео (или какой выбран вручную) и чем кончались попытки.
 // В localStorage не пишем — после перезапуска перебор снова с первого.
 const sessV = {}, vStat = {};
@@ -740,7 +746,7 @@ function attach(el, it, onOk, onFail, onProgress) {
   // Быстрый старт: начинаем с самого лёгкого уровня и коротким буфером, после первого кадра
   // буфер растёт, а ABR сам поднимает качество.
   const h = new Hls({ startLevel: 0, startFragPrefetch: true, capLevelToPlayerSize: true, maxBufferLength: 6, maxMaxBufferLength: 30, backBufferLength: 30,
-    manifestLoadingTimeOut: 8000, manifestLoadingMaxRetry: 1, manifestLoadingRetryDelay: 500,
+    manifestLoadingTimeOut: slowSrc(it) ? 16000 : 8000, manifestLoadingMaxRetry: 1, manifestLoadingRetryDelay: 500,
     levelLoadingTimeOut: 8000, levelLoadingMaxRetry: 1, levelLoadingRetryDelay: 500,
     fragLoadingTimeOut: 15000, fragLoadingMaxRetry: 2, fragLoadingRetryDelay: 500 });
   let mediaRetry = 0;
@@ -830,8 +836,8 @@ function play(it, dir = 1, byUser = false, forceVi = null) {
       if (pickVariant(it, tried, 0)) { msg("Источник не ответил — пробую другой…"); setTimeout(() => { if (tok === playToken) launch(); }, 50); return; }
       giveUp();
     };
-    // Ждём не дольше 8 с тишины (YouTube — 15 с); каждый загруженный манифест/сегмент продлевает ожидание, но не дольше 20 с всего.
-    const idle = v.x === "yt" ? 15000 : 8000, t0 = Date.now();
+    // Ждём не дольше 8 с тишины (YouTube — 15 с, rostv.app — 16 с); каждый загруженный манифест/сегмент продлевает ожидание, но не дольше 20 с всего.
+    const idle = v.x === "yt" ? 15000 : slowSrc(v) ? 16000 : 8000, t0 = Date.now();
     const arm = () => {
       if (tok !== playToken || started) return;
       clearTimeout(watchdog);
