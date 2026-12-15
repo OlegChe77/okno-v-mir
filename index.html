@@ -110,6 +110,12 @@
   .age input[type=text], .age input[type=password] { width: 100%; box-sizing: border-box; margin: 0 0 10px; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font: inherit; }
   .age .chk { display: flex; gap: 8px; align-items: flex-start; margin: 0 0 12px; font-size: 13px; color: var(--muted); text-align: left; }
   .age .chk[hidden] { display: none; }
+  .age .adult { margin: 0 0 12px; padding: 10px 12px; border-radius: 9px; background: rgba(255, 90, 90, .1); border: 1px solid rgba(255, 110, 110, .55); text-align: left; font-size: 13px; }
+  .age .adult[hidden] { display: none; }
+  .age .adult b { display: block; margin: 0 0 4px; color: #ff8a8a; }
+  .age .adult span { display: block; margin: 0 0 10px; color: var(--muted); }
+  .age .adult .chk { margin: 0; color: var(--text); font-weight: 600; }
+  .age button.yes:disabled { opacity: .45; cursor: not-allowed; }
   .age .warn { margin: -2px 0 10px; padding: 7px 10px; border-radius: 8px; background: rgba(255, 181, 71, .14); border: 1px solid rgba(255, 181, 71, .5); color: var(--accent); font-size: 13px; text-align: left; }
   .age .warn[hidden] { display: none; }
   .age .err { min-height: 18px; margin: 0 0 8px; color: #ff7b7b; font-size: 13px; }
@@ -380,7 +386,11 @@
     <input id="regName" type="text" placeholder="Имя" maxlength="30" autocomplete="username" required>
     <input id="regCodeIn" type="text" placeholder="Код восстановления (XXXX-XXXX-XXXX)" maxlength="20" autocomplete="off" spellcheck="false" hidden>
     <input id="regPass" type="password" placeholder="Пароль (от 4 символов)" maxlength="200" autocomplete="new-password" required>
-    <label class="chk" id="regAgeRow"><input type="checkbox" id="regAge"> Мне есть 18 лет, каналы содержат материалы для взрослых</label>
+    <div class="adult" id="regAgeRow">
+      <b>⚠ Внимание: только для взрослых (18+)</b>
+      <span>Раздел содержит каналы с материалами для взрослых. Регистрируясь, вы подтверждаете, что вам исполнилось 18 лет и вы смотрите такие материалы добровольно и под свою ответственность. Если вам нет 18 лет, закройте это окно.</span>
+      <label class="chk"><input type="checkbox" id="regAge"> Я подтверждаю, что мне исполнилось 18 лет</label>
+    </div>
     <div class="warn" id="regWarn" role="status" hidden></div>
     <div class="err" id="regErr" role="alert"></div>
     <div class="row"><button class="yes" id="regGo" type="submit">Зарегистрироваться</button><button type="button" id="ageNo">Отмена</button></div>
@@ -1071,12 +1081,16 @@ function setRegMode(m) {
   const t = REG_TXT[m];
   $("#ageT").textContent = t[0]; $("#regHint").textContent = t[1]; $("#regGo").textContent = t[2]; $("#regSwitch").textContent = t[3];
   $("#regAgeRow").hidden = m !== "register";
+  regAge.checked = false; syncRegGo();
   regCodeIn.hidden = m !== "reset"; regCodeIn.required = m === "reset";
   $("#regForgot").parentElement.hidden = m !== "login";
   regPass.placeholder = m === "reset" ? "Новый пароль (от 4 символов)" : "Пароль (от 4 символов)";
   regPass.autocomplete = m === "login" ? "current-password" : "new-password";
   regErr.textContent = ""; regWarn.hidden = true;
 }
+// Регистрация только после подтверждения возраста: без галочки кнопка неактивна (сервер тоже проверяет age)
+function syncRegGo() { $("#regGo").disabled = regMode === "register" && !regAge.checked; }
+regAge.onchange = syncRegGo;
 function openAge() { setRegMode(store.get("okno.hasAcc", false) ? "login" : "register"); regName.value = store.get("okno.lastName", ""); ageBox.hidden = false; (regName.value ? regPass : regName).focus(); }
 function closeAge() {
   if (!$("#codeBox").hidden) return location.reload();  // код показан, аккаунт уже создан/сброшен
