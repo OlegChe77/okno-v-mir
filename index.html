@@ -491,8 +491,97 @@ const $ = s => document.querySelector(s);
 const DAY = 864e5, PAGE = 400;
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  put(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  set(k, v) {
+    if (k === "okno.favs") putBase();  // вместе со списком — от чего он отличается: в другой вкладке сверка могла быть новее
+    this.put(k, v);
+    if (k === "okno.favs" || SYNCED.includes(k)) { clearTimeout(syncT); syncT = setTimeout(pushPrefs, 200); }
+  },
 };
+/* ---- избранное и настройки, общие для всех портов ---- */
+// localStorage у каждого порта свой, а порт может смениться, поэтому главная копия — на сервере (prefs.py), здесь черновик.
+// base — что было на сервере при прошлой сверке; отправляем только отличия от неё, иначе забытая копия другого порта
+// возвращала бы удалённые звёздочки. Баз несколько, по метке сервера: на одном порту бывают копии из разных папок.
+// Нет базы — первая встреча: сервер берёт всё, что есть в браузере (так переезжает избранное прежних версий).
+const SYNCED = ["mode", "country", "topic", "muted", "vol", "yt", "cat", "mine", "last", "updSkip", "hasAcc", "adultHide"].map(k => "okno." + k);
+let bases = {}, srvId = "", base = null, srvInfo = {}, syncOn = false, syncing = false, syncT = 0, moreFavs = false;
+function useBase(id) { srvId = id; base = bases[id] || null; srvInfo = {}; }
+function putBase() {
+  if (!base) return;
+  bases = { ...store.get("okno.base", {}), [srvId]: { ...base, t: Date.now() } };
+  for (const id of Object.keys(bases).sort((a, b) => bases[b].t - bases[a].t).slice(4)) delete bases[id];
+  store.put("okno.base", bases);
+}
+// list, info — звёздочки и сведения о них; allInfo — слать все сведения, которых у сервера ещё нет, а не только новых
+function syncReq(list, info, allInfo) {
+  const b = base || { favs: [], set: {} }, was = new Set(b.favs), have = new Set(list);
+  const r = { id: srvId, first: !base, favs: list, add: list.filter(u => !was.has(u)), del: b.favs.filter(u => !have.has(u)), info: {}, set: {} };
+  for (const u of list) if (info[u] && (allInfo ? srvInfo[u] !== JSON.stringify(info[u]) : !was.has(u))) r.info[u] = info[u];
+  for (const k of SYNCED) { const v = store.get(k, null); if (v !== null && JSON.stringify(v) !== JSON.stringify(b.set[k])) r.set[k] = v; }
+  return r;
+}
+// Ответ d на запрос r: новая база и список звёздочек с учётом того, что успели нажать, пока шёл запрос (now)
+function syncDone(d, r, now, set) {
+  const had = new Set(r.favs), cur = new Set(now), out = new Set(d.favs.filter(u => cur.has(u) || !had.has(u)));
+  for (const u of now) if (!had.has(u)) out.add(u);
+  srvId = d.id; base = { favs: d.favs, set }; moreFavs = !!d.more;
+  for (const u in r.info) srvInfo[u] = JSON.stringify(r.info[u]);
+  for (const u in d.info) srvInfo[u] = JSON.stringify(d.info[u]);
+  return [...out];
+}
+// Первая сверка — до того, как страница прочтёт настройки, поэтому запрос синхронный (сервер на этом же компьютере).
+(function loadPrefs() {
+  const ask = r => {
+    const x = new XMLHttpRequest();
+    x.open("POST", "/api/prefs", false); x.setRequestHeader("Content-Type", "application/json"); x.send(JSON.stringify(r));
+    syncOn = x.status !== 404;  // 404 — страница новая, а сервер ещё прежней версии: живём, как раньше
+    return x.status === 200 ? JSON.parse(x.responseText) : null;
+  };
+  try {
+    const list = store.get("okno.favs", null), info = store.get("okno.favInfo", {});
+    if (list) bases = store.get("okno.base", {});  // список пропал, а база осталась — это не «удалили всё»
+    useBase(Object.keys(bases).sort((a, b) => bases[b].t - bases[a].t)[0] || "");
+    let r = syncReq(list || [], info), d = ask(r);
+    if (d && d.again) { useBase(d.id); r = syncReq(list || [], info); d = ask(r); }
+    if (!d || !d.favs) return;
+    for (const k of SYNCED) if (k in d.set) store.put(k, d.set[k]);
+    const set = {};
+    for (const k of SYNCED) { const v = store.get(k, null); if (v !== null) set[k] = v; }
+    const now = syncDone(d, r, r.favs, set), cards = {};
+    for (const u of now) if (d.info[u] || info[u]) cards[u] = d.info[u] || info[u];
+    store.put("okno.favs", now); store.put("okno.favInfo", cards);
+    putBase();
+  } catch {}
+})();
+// force — спросить сервер, даже если отправлять нечего; bye — страница закрывается, ответа не ждём
+async function pushPrefs(force = false, bye = false) {
+  clearTimeout(syncT);
+  if (!syncOn) return;
+  if (syncing && !bye) { syncT = setTimeout(pushPrefs, 200); return; }
+  const r = syncReq([...favs], favInfo, true), some = o => Object.keys(o).length > 0;
+  if (!force && !r.first && !some(r.add) && !some(r.del) && !some(r.info) && !some(r.set)) return;
+  const body = JSON.stringify(r);
+  const send = () => fetch("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: body.length < 20000 });
+  if (bye) { send().catch(() => {}); return; }  // не дошло — отличия уйдут при следующем открытии
+  syncing = true;
+  try {
+    const q = await send(), d = q.ok ? await q.json() : null;
+    if (d && d.again) { useBase(d.id); syncT = setTimeout(pushPrefs, 0); }
+    else if (d) {
+      const now = [...favs], next = syncDone(d, r, now, { ...(base && base.set), ...r.set });
+      if (next.join("\n") !== now.join("\n")) {  // звёздочки изменились в другой вкладке или браузере
+        favs.clear();
+        for (const u of next) { favs.add(u); if (!favInfo[u] && d.info[u]) favInfo[u] = d.info[u]; }
+        for (const u in favInfo) if (!favs.has(u)) delete favInfo[u];
+        store.put("okno.favs", next); store.put("okno.favInfo", favInfo);
+        showFavs();
+      }
+      putBase();
+    }
+  } catch {}
+  syncing = false;
+}
+addEventListener("pagehide", () => pushPrefs(false, true));
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const norm = s => String(s || "").toLowerCase().replace(/ё/g, "е");
 let regionNames = null;
@@ -798,7 +887,14 @@ function toggleFav(it) {
   saveFavs();
   syncFavBtn();
   if (mode === "fav") { applyFilter(); highlight(); return; }       // убрали — строка исчезает из списка
-  const li = list.querySelector(`li[data-id="${it.id}"] .fv`);
+  paintFav(it);
+}
+function showFavs() {
+  syncFavBtn();
+  if (mode === "fav") { applyFilter(); highlight(); } else for (const li of list.querySelectorAll("li[data-id]")) paintFav(ITEMS[+li.dataset.id]);
+}
+function paintFav(it) {
+  const li = it && list.querySelector(`li[data-id="${it.id}"] .fv`);
   if (li) { li.classList.toggle("on", isFav(it)); li.title = isFav(it) ? "Убрать из избранного" : "В избранное"; li.querySelector("use").setAttribute("href", "#i-star" + (isFav(it) ? "" : "-o")); }
 }
 function syncFavBtn() {
@@ -1786,6 +1882,7 @@ function showUpdate(u) {
   }
   await loadLists();
   for (const it of ITEMS) it._s = searchText(it);
+  if (moreFavs) await pushPrefs(true);  // каталог готов: теперь сервер знает, какие звёздочки без сведений можно показать
   resolveFavs();
   document.querySelectorAll(".tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.mode === mode));
   buildFacets();

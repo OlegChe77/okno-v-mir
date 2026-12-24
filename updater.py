@@ -314,29 +314,41 @@ def apply():
 
 # ---------------------------------------------------------------- перезапуск
 
+def restarting():
+    """Нас запустил помощник перезапуска? Метка остаётся на месте."""
+    try:
+        return time.time() - os.path.getmtime(RESTART_FLAG) < 120
+    except OSError:
+        return False
+
+
 def restart_flag_fresh():
     """Был перезапуск после обновления (метка свежая)? Метка снимается. Тогда новую вкладку не открываем:
     открытая страница сама перезагрузится."""
+    fresh = restarting()
     try:
-        fresh = time.time() - os.path.getmtime(RESTART_FLAG) < 120
         os.remove(RESTART_FLAG)
         return fresh
     except OSError:
         return False
 
 
-def spawn_relaunch(cmd, args=None, hidden=True):
+def spawn_relaunch(cmd, args=None, hidden=True, port=None):
     """Запускает помощника: он дожидается выхода этого процесса и запускает программу заново
-    (cmd — start.bat или python, args — аргумент). Сам процесс после этого должен завершиться."""
+    (cmd — start.bat или python, args — аргумент). Сам процесс после этого должен завершиться.
+    port — где программа работает сейчас: новая займёт его же, там её ждёт открытая страница."""
     os.makedirs(CACHE, exist_ok=True)
     with open(RESTART_FLAG, "w") as f:
         f.write(str(time.time()))
     if sys.platform != "win32":
         return False
+    import ports  # не вверху файла: для отката updater.py запускается один, из BACKUP
     env = dict(os.environ, R_PID=str(os.getpid()), R_EXE=cmd, R_ARGS=args or "", R_DIR=ROOT,
                R_STYLE="Hidden" if hidden else "Normal", R_PY=sys.executable, R_PEND=PENDING, R_WAIT=str(START_WAIT),
                R_BACK='"%s" rollback "%s"' % (os.path.join(BACKUP, "updater.py"), ROOT),
-               R_PORT=os.environ.get("PORT", "8765"))
+               R_PORT=str(port or ports.wanted(_log)), R_RUN=ports.pid_files())
+    if port:
+        env[ports.RESUME] = str(port)
     ps = ("Wait-Process -Id ([int]$env:R_PID) -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 800; "
           "$a=@{FilePath=$env:R_EXE;WorkingDirectory=$env:R_DIR;WindowStyle=$env:R_STYLE}; "
           "if($env:R_ARGS){$a.ArgumentList=$env:R_ARGS}; $t0=Get-Date; Start-Process @a; "
@@ -345,8 +357,12 @@ def spawn_relaunch(cmd, args=None, hidden=True):
           "while((Test-Path -LiteralPath $env:R_PEND) -and (Get-Date) -lt $end){Start-Sleep -Milliseconds 500}; "
           "if(Test-Path -LiteralPath $env:R_PEND){"
           # зависшая новая версия держит порт: закрываем только python, запущенный после перезапуска
-          "Get-NetTCPConnection -LocalPort ([int]$env:R_PORT) -State Listen -ErrorAction SilentlyContinue | "
-          "ForEach-Object {Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue} | "
+          # (порт мог оказаться другим, поэтому смотрим и pid в замках запуска)
+          "$ids=@((Get-NetTCPConnection -LocalPort ([int]$env:R_PORT) -State Listen -ErrorAction SilentlyContinue).OwningProcess); "
+          "Get-ChildItem -Path $env:R_RUN -ErrorAction SilentlyContinue | "
+          "ForEach-Object {try{$ids+=(Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).pid}catch{}}; "
+          "$ids | Where-Object {$_} | Select-Object -Unique | "
+          "ForEach-Object {Get-Process -Id $_ -ErrorAction SilentlyContinue} | "
           "Where-Object {$_.ProcessName -like 'python*' -and $_.StartTime -ge $t0} | "
           "Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; "
           "Start-Process -FilePath $env:R_PY -ArgumentList $env:R_BACK -WindowStyle Hidden -Wait; Start-Process @a}")

@@ -32,12 +32,13 @@ from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import mylists
+import ports
+import prefs
 import sources
 import updater
 import viewcams
 
-HOST = "127.0.0.1"
-PORT = int(os.environ.get("PORT", "8765"))
+PORT = ports.DEFAULT  # настоящий порт: его ставит make_server, когда порт уже занят
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(ROOT, "cache")
 
@@ -368,7 +369,22 @@ def keep_adult(old_items, items):
 
 
 MYLISTS = mylists.MyLists()
+PREFS = prefs.Prefs()
 CATALOG = Catalog()
+_plain = (None, set())  # (каталог, ссылки его обычных каналов)
+
+
+def is_adult_url(u):
+    return u in ADULT_URLS
+
+
+def is_plain_url(u):
+    """Ссылка обычного канала каталога. Каталога ещё нет — неизвестно, то есть False."""
+    global _plain
+    snap = CATALOG.snap
+    if _plain[0] is not snap:
+        _plain = (snap, split_urls(snap.items)[1] if snap else set())
+    return u in _plain[1] and u not in ADULT_URLS
 
 
 class Accounts:
@@ -1012,8 +1028,7 @@ def confirm_started():
     while good < 2:
         time.sleep(4)
         try:
-            with urllib.request.urlopen(f"http://{HOST}:{PORT}/api/me", timeout=5) as r:
-                good = good + 1 if r.status == 200 else 0
+            good = good + 1 if ports.answers(PORT, 5) else 0
         except Exception:
             good = 0
     updater.confirm()
@@ -1516,7 +1531,7 @@ STATIC = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "OknoVMir/0.1"
+    server_version = ports.MARK
 
     def log_message(self, fmt, *args):  # не засоряем консоль запросами
         pass
@@ -1579,6 +1594,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "запрос отклонён"}, 403)
             if path.startswith("/api/lists/"):
                 return self.lists_post(path)
+            if path == "/api/prefs":
+                return self.prefs_post()
             n = int(self.headers.get("Content-Length") or 0)
             data = json.loads(self.rfile.read(min(n, 2048)) or b"{}")
             cookie = "okno_s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000"
@@ -1612,17 +1629,40 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self.send_json({"error": "некорректный запрос"}, 400)
 
+    def read_body(self, limit):
+        """Тело запроса или None, если оно пустое или больше limit."""
+        n = int(self.headers.get("Content-Length") or 0)
+        if 0 < n <= limit:
+            return self.rfile.read(n)
+        left = min(n, 3 * mylists.MAX_BODY)  # дочитываем впустую, иначе браузер увидит обрыв, а не ответ
+        while left > 0 and (chunk := self.rfile.read(min(left, 1 << 20))):
+            left -= len(chunk)
+        return None
+
+    def prefs_post(self):
+        """Сверка избранного и настроек страницы с cache/prefs.json. Проверки do_POST уже пройдены."""
+        if self.foreign_site():
+            return self.send_json({"error": "запрос отклонён"}, 403)
+        body = self.read_body(prefs.MAX_BODY)
+        if body is None:
+            return self.send_json({"error": "слишком большой запрос"}, 413)
+        data = json.loads(body)
+        try:
+            return self.send_json(PREFS.sync(data, bool(self.session_user()), is_adult_url, is_plain_url))
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return None  # страница закрылась, не дождавшись ответа; изменения уже записаны
+        except OSError as e:
+            log("избранное:", e)
+            return self.send_json({"error": "Не удалось сохранить избранное на диск."}, 500)
+
     def lists_post(self, path):
         """Окно «Мои списки»: добавить (ссылка или файл в base64) и удалить. Проверки do_POST уже пройдены."""
         if self.foreign_site():
             return self.send_json({"error": "запрос отклонён"}, 403)
-        n = int(self.headers.get("Content-Length") or 0)
-        if not 0 < n <= (mylists.MAX_BODY if path == "/api/lists/add" else 2048):
-            left = min(n, 3 * mylists.MAX_BODY)  # дочитываем впустую, иначе браузер увидит обрыв, а не ответ
-            while left > 0 and (chunk := self.rfile.read(min(left, 1 << 20))):
-                left -= len(chunk)
+        body = self.read_body(mylists.MAX_BODY if path == "/api/lists/add" else 2048)
+        if body is None:
             return self.send_json({"error": str(mylists.too_big())}, 413)
-        data = json.loads(self.rfile.read(n))
+        data = json.loads(body)
         out = {"ok": True}
         try:
             if path == "/api/lists/add":
@@ -1819,18 +1859,42 @@ def restart_program():
         return fn()
     if sys.platform == "win32":  # запуск из консоли: python server.py
         # путь в кавычках: Start-Process отдаёт ArgumentList строкой, а в пути к программе бывают пробелы
-        updater.spawn_relaunch(sys.executable, '"%s"' % os.path.join(ROOT, "server.py"), hidden=False)
+        updater.spawn_relaunch(sys.executable, '"%s"' % os.path.join(ROOT, "server.py"), hidden=False,
+                               port=PORT)
         os._exit(0)
+    os.environ[ports.RESUME] = str(PORT)
     os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
-def main():
-    threading.Thread(target=startup, daemon=True).start()
-    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+def make_server(sock):
+    """Сервер на уже занятом сокете (ports.claim). Отсюда же программа узнаёт свой настоящий порт."""
+    global PORT
+    srv = ThreadingHTTPServer(sock.getsockname(), Handler, bind_and_activate=False)
+    srv.socket.close()
+    srv.socket = sock
+    srv.server_name, srv.server_port = srv.server_address = sock.getsockname()
     srv.daemon_threads = True
-    url = f"http://{HOST}:{PORT}/"
+    PORT = srv.server_port
+    return srv
+
+
+def main():
+    browser = "--no-browser" not in sys.argv
+    got = ports.claim(log, updater.restarting())
+    if not got.sock:
+        if not got.port:
+            sys.exit("Окно в мир уже запущено из этой папки, но не отвечает. Закройте его и запустите снова.")
+        log("Окно в мир уже работает:", ports.url(got.port))
+        if browser:
+            webbrowser.open(ports.url(got.port))
+        return
+    srv = make_server(got.sock)
+    threading.Thread(target=startup, daemon=True).start()
+    url = ports.url(PORT)
     log("Окно в мир работает:", url, "(закрыть — Ctrl+C)")
-    if "--no-browser" not in sys.argv and not updater.restart_flag_fresh():
+    # после обновления страницу не открываем: она сама ждёт на прежнем порту (если его не успели занять)
+    waiting = updater.restart_flag_fresh() and got.port == got.asked
+    if browser and not waiting:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     try:
         srv.serve_forever()

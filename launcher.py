@@ -7,26 +7,22 @@ import json
 import logging
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import threading
 import time
 import traceback
-import urllib.request
 import webbrowser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 os.chdir(ROOT)
 sys.path.insert(0, str(ROOT))
+import ports  # noqa: E402
 from splash import Splash  # noqa: E402
 LOG = ROOT / "cache" / "app.log"
 ICON = ROOT / "app.ico"
 TITLE = "Окно в мир"
-PORT = int(os.environ.get("PORT", "8765"))
-HOST = "127.0.0.1"
-URL = f"http://{HOST}:{PORT}/"
 
 
 def setup_log() -> None:
@@ -46,29 +42,10 @@ def message(text: str) -> None:
     ctypes.windll.user32.MessageBoxW(None, text, TITLE, 0x10 | 0x10000 | 0x40000)   # ICONERROR | SETFOREGROUND | TOPMOST
 
 
-def ours_running() -> bool:
-    """На порту уже наша программа? (/api/me отдаёт JSON с ключом user)"""
-    try:
-        with urllib.request.urlopen(URL + "api/me", timeout=1.5) as r:  # noqa: S310 (только 127.0.0.1)
-            return "user" in json.loads(r.read().decode("utf-8"))
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def bind_exclusive() -> socket.socket:
-    """Порт только нам: на Windows SO_REUSEADDR (его ставит http.server) позволяет второму серверу
-    «молча» сесть на занятый порт — поэтому сокет открываем сами с SO_EXCLUSIVEADDRUSE."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-    s.bind((HOST, PORT))
-    s.listen(128)
-    return s
-
-
 class App:
-    def __init__(self, sock: socket.socket):
-        self.sock = sock
+    def __init__(self, got: ports.Claim):
+        self.got = got
+        self.url = ports.url(got.port)
         self.srv = None
         self.error = None
         self._opened = 0.0
@@ -77,32 +54,26 @@ class App:
         if time.time() - self._opened < 1.0:   # двойной щелчок по значку = два щелчка
             return
         self._opened = time.time()
-        webbrowser.open(URL)
+        webbrowser.open(self.url)
 
     def boot(self, splash) -> None:
         """В фоне, пока крутится заставка."""
         try:
             import server
-            from http.server import ThreadingHTTPServer
-            srv = ThreadingHTTPServer((HOST, PORT), server.Handler, bind_and_activate=False)
-            srv.socket.close()
-            srv.socket = self.sock                    # наш сокет с SO_EXCLUSIVEADDRUSE
-            srv.server_address = self.sock.getsockname()
-            srv.daemon_threads = True
-            self.srv = srv
+            self.srv = srv = server.make_server(self.got.sock)
             threading.Thread(target=server.startup, daemon=True).start()
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             for _ in range(100):
-                if ours_running():
+                if ports.answers(self.got.port):
                     break
                 time.sleep(0.1)
             else:
                 self.error = "Сервер программы не ответил."
                 return
-            logging.info("сервер работает: %s", URL)
+            logging.info("сервер работает: %s", self.url)
             import updater
             server.RESTART["fn"] = self.restart_after_update
-            if updater.restart_flag_fresh():
+            if updater.restart_flag_fresh() and self.got.port == self.got.asked:
                 logging.info("перезапуск после обновления: страница обновится сама")
             else:
                 self.open_browser()
@@ -118,7 +89,7 @@ class App:
         import tray
         import updater
         logging.info("перезапуск после обновления")
-        if not updater.spawn_relaunch(str(ROOT / "start.bat")):
+        if not updater.spawn_relaunch(str(ROOT / "start.bat"), port=self.got.port):
             return
         tray.request_exit()               # значок уходит из трея, цикл main() завершается → os._exit(0)
         time.sleep(5)
@@ -189,17 +160,24 @@ def make_shortcut() -> None:
 def main() -> None:
     setup_log()
     threading.Thread(target=make_shortcut, daemon=True).start()
+    import updater
     try:
-        sock = bind_exclusive()
+        got = ports.claim(logging.info, updater.restarting())
     except OSError:
-        if ours_running():                # уже запущена — просто открыть страницу
-            logging.info("уже запущена — открываю браузер")
-            webbrowser.open(URL)
-            return
-        message(f"Порт {PORT} занят другой программой.\n\nВозможно, это старая копия «Окна в мир», запущенная из консоли, "
-                "— закройте её. Или задайте другой порт: переменная PORT.")
+        logging.exception("порт")
+        message("Не удалось занять ни одного порта для программы. Перезагрузите компьютер и запустите её снова."
+                "\n\nЛог: cache\\app.log")
         return
-    a = App(sock)
+    if not got.sock:
+        if got.port:                      # уже запущена из этой папки — просто открыть страницу
+            logging.info("уже запущена — открываю браузер: %s", ports.url(got.port))
+            webbrowser.open(ports.url(got.port))
+        else:
+            logging.info("уже запущена, но не отвечает")
+            message("Программа уже запущена, но не отвечает.\n\nЗакройте её: значок у часов → «Выход», либо процесс pythonw "
+                    "в диспетчере задач. Потом запустите снова.")
+        return
+    a = App(got)
     splash = Splash(TITLE)
     threading.Thread(target=a.boot, args=(splash,), daemon=True).start()
     splash.run()
