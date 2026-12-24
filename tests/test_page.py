@@ -87,6 +87,7 @@ TESTS = {
         mode = "wall"; wakeUp(); assert.equal(log[4], "build");""",
     "номер версии и плашка обновления": r"""
         const els = {}, el = () => ({ hidden: true, textContent: "", innerHTML: "", classList: { toggle(c, on) { this.err = on; } }, style: {}, getBoundingClientRect: () => ({ left: 0, top: 0, bottom: 0 }) });
+        const window = {}, location = { reload() { throw Error("лишняя перезагрузка"); } };
         const $ = s => els[s] ||= el(), esc = s => String(s), setTimeout = () => 1, clearTimeout = () => {};
         let get = {}, ans = {}, sent = [];
         const fetch = async () => ({ json: async () => get }), post = async p => { sent.push(p); if (ans instanceof Error) throw ans; return { ok: true, d: ans }; };
@@ -103,6 +104,53 @@ TESTS = {
         ans = { ...no, error: "нет связи с GitHub" }; await askUpdate(); assert.match(m.textContent, /нет связи/); assert.ok(m.classList.err);
         ans = new Error("x"); await askUpdate(); assert.match(m.textContent, /не отвечает/);
         ans = { ...no, error: null }; await askUpdate(); assert.ok(!m.classList.err);""",
+    "ход обновления: полоска, повторное нажатие, ошибка, перезагрузка": r"""
+        const el = () => ({ hidden: true, textContent: "", innerHTML: "", at: {}, cls: {}, classList: { toggle(c, on) { this.o[c] = on; } }, style: {},
+          setAttribute(k, v) { this.at[k] = v; }, removeAttribute(k) { delete this.at[k]; }, getBoundingClientRect: () => ({ left: 0, top: 0, bottom: 0 }) });
+        const els = {}, $ = s => { if (!els[s]) { const e = els[s] = el(); e.classList.o = e.cls; e.firstElementChild = el(); } return els[s]; }, esc = s => String(s);
+        const sess = {}, sessionStorage = { getItem: k => sess[k] ?? null, setItem(k, v) { sess[k] = v; } };
+        let queue = [], sent = 0, reloads = 0, seen = [], told = 0, chan = null, apply = { ok: true, d: { run: "a" } };
+        const window = { BroadcastChannel: 1 }, location = { reload() { reloads++; } };
+        class BroadcastChannel { constructor() { chan = this; } postMessage() { told++; } }
+        const look = () => [$("#updText").innerHTML.replace(/<[^>]+>/g, ""), $("#updProg").hidden ? "" : $("#updNum").textContent, $("#updBar").at["aria-valuenow"], $("#updGo").hidden];
+        const setTimeout = (f, ms) => { if (ms <= 3000) { seen.push(look()); setImmediate(f); } return 1; }, clearTimeout = () => {};
+        const fetch = async () => { const u = queue.length > 1 ? queue.shift() : queue[0]; if (!u) throw new TypeError("x"); return { json: async () => u }; };
+        const post = async () => { sent++; return apply; };
+        UPDATE_CODE
+        const idle = { current: "1.9", latest: "2.0", available: true, news: ["Раз"], run: "a", applying: false }, MB = 1048576;
+        const at = (stage, got = 0, size = 0) => ({ ...idle, applying: true, progress: { stage, got, size, version: "2.0" } });
+        const settle = async () => { for (let i = 0; i < 60; i++) await new Promise(setImmediate); };
+        queue = [idle]; await checkUpdate(); assert.deepEqual([look()[3], $("#updProg").hidden, $("#updNews").hidden], [false, true, false]);
+        // обрыв: полоска с процентами, потом причина и снова «Обновить»; двойное нажатие шлёт один запрос
+        queue = [at("download"), at("download", 5 * MB, 10 * MB), at("download", 3 * MB), { ...idle, fail: "связь оборвалась" }];
+        const p1 = $("#updGo").onclick(), p2 = $("#updGo").onclick(); await checkUpdate(); await p1; await p2; await settle();
+        assert.equal(sent, 1); assert.equal(told, 1);
+        assert.deepEqual(seen, [["Скачиваю версию 2.0…", "", undefined, true], ["Скачиваю версию 2.0…", "43% · 5,0 из 10,0 МБ", 43, true], ["Скачиваю версию 2.0…", "3,0 МБ", undefined, true]]);
+        assert.deepEqual(look(), ["Не удалось обновить: связь оборвалась.", "", undefined, false]);
+        await checkUpdate(); assert.match(look()[0], /оборвалась/);                       // очередная проверка причину не стирает
+        // удачно: сервер пропал, ответил новый запуск — одна перезагрузка
+        seen = []; queue = [at("check"), at("files", 1, 2), at("restart"), null, { ...idle, current: "2.0", run: "b", available: false }];
+        await $("#updGo").onclick(); await settle();
+        assert.deepEqual(seen.map(x => x[0]), ["Проверяю архив…", "Заменяю файлы…", "Перезапускаю программу…", "Перезапускаю программу…"]);
+        assert.deepEqual(seen.map(x => x[2]), [87, 93, undefined, undefined]); assert.equal(reloads, 1); assert.equal(look()[2], 100);
+        // программа не приняла запрос
+        updBusy = false; apply = { ok: false, d: {} }; queue = [idle]; await $("#updGo").onclick(); assert.match(look()[0], /не приняла/); assert.equal(updBusy, false);
+        // вторая вкладка: узнала от первой, показывает тот же ход и перезагружается сама
+        seen = []; queue = [at("files", 1, 2), at("files", 1, 2), { ...idle, run: "b" }]; chan.onmessage(); await settle();
+        assert.equal(seen[0][0], "Заменяю файлы…"); assert.equal(reloads, 2);
+        // вкладка всё проспала: перезагрузка только при другой версии
+        updBusy = false; queue = [{ ...idle, run: "c" }]; await checkUpdate(); assert.equal(reloads, 2);
+        queue = [{ ...idle, run: "d", current: "2.0", available: false }]; await checkUpdate(); assert.equal(reloads, 3);
+        // новая страница: «Обновлено» один раз, и плашку не прячет проверка; потом версия не удержалась
+        updRun = ""; const fresh = { current: "2.0", latest: null, available: false, run: "d", updated: "1.9", pending: true };
+        queue = [fresh, null, { ...fresh, run: "e", current: "1.9" }]; await checkUpdate(); assert.equal(look()[0], "Обновлено до версии 2.0"); assert.ok(!$("#upd").hidden && look()[3]);
+        await settle(); assert.equal(reloads, 4);
+        queue = [{ ...fresh, pending: false }]; await checkUpdate(); assert.ok(!$("#upd").hidden);
+        updRun = ""; updNote = 0; await checkUpdate(); assert.ok($("#upd").hidden);
+        // после отката — прежняя версия, и «Позже» этому не мешает
+        updRun = ""; store.set("okno.updSkip", "2.0"); const back = { ...idle, run: "f", returned: "2.0", failed: true };
+        queue = [{ ...back, available: false, latest: null }]; await checkUpdate(); assert.equal(look()[0], "Версия 2.0 не запустилась, вернулась прежняя — 1.9");
+        queue = [back]; await checkUpdate(); assert.match(look()[0], /не запустилась, возвращена 1.9/); assert.equal(look()[3], false);""",
     "пересборка: устаревшие поля не остаются": r"""
         const old = cat(tv("A", "http://a", [], { ua: "X", kr: 3 })); const now = mergeCatalog(old, cat(tv("A", "http://a")));
         assert.ok(now[0] === old[0] && !now[0].ua && !now[0].kr);""",

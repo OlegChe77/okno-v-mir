@@ -34,8 +34,15 @@
   .upd .go:disabled { opacity: .6; cursor: default; }
   .upd .later { background: none; color: var(--muted); border: 1px solid var(--line); }
   .upd .news { flex-basis: 100%; margin: 0; font-size: 13px; color: var(--muted); }
-  .upd .msg { color: var(--muted); }
+  .upd .doing { color: var(--muted); white-space: nowrap; }
   .upd .err { color: var(--bad); }
+  .updprog { display: flex; align-items: center; gap: 10px; flex: 1 1 240px; min-width: 0; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .updprog[hidden] { display: none; }
+  .updbar { flex: 1; min-width: 60px; max-width: 420px; height: 8px; border-radius: 99px; background: var(--line); overflow: hidden; }
+  .updbar i { display: block; height: 100%; width: 0; border-radius: 99px; background: var(--accent); transition: width .4s; }
+  .updbar.wait i { width: 30%; transition: none; animation: updwait 1.4s ease-in-out infinite; }
+  @keyframes updwait { from { transform: translateX(-100%); } to { transform: translateX(334%); } }
+  @media (prefers-reduced-motion: reduce) { .updbar.wait i { width: 100%; opacity: .5; animation: none; } }
 
   /* ---------- шапка ---------- */
   .top {
@@ -377,8 +384,12 @@
   </div>
 </header>
 
-<div class="upd" id="upd" hidden role="status">
-  <span id="updText"></span>
+<div class="upd" id="upd" hidden>
+  <span id="updText" role="status"></span>
+  <div class="updprog" id="updProg" hidden>
+    <div class="updbar" id="updBar" role="progressbar" aria-label="Ход обновления" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+    <span id="updNum" aria-hidden="true"></span>
+  </div>
   <p class="news" id="updNews" hidden></p>
   <button type="button" class="btn go" id="updGo" title="Скачать новую версию, заменить файлы и перезапустить программу">Обновить</button>
   <button type="button" class="btn later" id="updLater" title="Спросить снова при следующей новой версии. Передумаете раньше — нажмите на номер версии под названием">Позже</button>
@@ -1812,16 +1823,25 @@ async function swapCatalog() {
 
 /* ---------------- самообновление ---------------- */
 const UPD_POLL = 2 * 60000;  // GitHub спрашивает сервер, страница узнаёт у него: это запрос внутри компьютера
-let updShown = "", updBusy = false, verBusy = false, verTimer = 0;
+let updShown = "", updBusy = false, updNote = 0, verBusy = false, verTimer = 0;
+let updRun = "", updVer = "";  // запуск программы и версия, с которыми загружена страница
+const updState = async () => { try { const u = await (await fetch("/api/update", { cache: "no-store" })).json(); return u && u.current ? u : null; } catch { return null; } };
+const nap = ms => new Promise(res => setTimeout(res, ms));
+const updTalk = window.BroadcastChannel ? new BroadcastChannel("okno.update") : null;  // остальным вкладкам: обновление началось
+if (updTalk) updTalk.onmessage = () => checkUpdate();
 const showVersion = v => { $("#ver").textContent = "версия " + (v && v !== "0" ? v : "неизвестна"); };
 async function checkUpdate(tries = 0) {
-  try {
-    const u = await (await fetch("/api/update")).json();
-    showVersion(u.current);
-    if (u.available) return showUpdate(u);
-    if (u.checking) { if (tries < 10) setTimeout(() => checkUpdate(tries + 1), 3000); }  // GitHub ещё не ответил
-    else if (!updBusy) $("#upd").hidden = true;  // обновили из другой вкладки
-  } catch {}
+  if (updBusy) return;  // за ходом следит followUpdate
+  const u = await updState();
+  if (!u || updBusy) return;
+  if (u.applying) return followUpdate(u.run);  // началось в другой вкладке
+  if (!updRun) { updVer = u.current; updateNote(u); if (u.pending) watchNew(u.run); }
+  else if (u.run !== updRun && u.current !== updVer) return location.reload();  // программа уже другой версии, а страница прежняя
+  updRun = u.run;
+  showVersion(u.current);
+  if (u.available) return showUpdate(u, !!updNote && u.failed);
+  if (u.checking) { if (tries < 10) setTimeout(() => checkUpdate(tries + 1), 3000); }  // GitHub ещё не ответил
+  else if (!updNote) $("#upd").hidden = true;  // обновили из другой вкладки
 }
 function verMsg(text, sec = 0, err = false) {  // sec — через сколько секунд убрать, 0 — не убирать
   const m = $("#verMsg"), b = $("#ver");
@@ -1841,7 +1861,7 @@ async function askUpdate() {
     showVersion(d.current);
     if (d.available) { verMsg(""); showUpdate(d, true); }
     else if (d.error) verMsg("Не удалось проверить: " + d.error + ".", 10, true);
-    else { $("#upd").hidden = true; verMsg("У вас последняя версия", 5); }
+    else { updNote = 0; $("#upd").hidden = true; verMsg("У вас последняя версия", 5); }
   } catch { verMsg("Не удалось проверить: программа не отвечает. Запустите её ярлыком «Окно в мир».", 10, true); }
   verBusy = false;
 }
@@ -1852,36 +1872,107 @@ function showUpdate(u, asked = false) {  // asked — нажали на номе
   if (!asked && (store.get("okno.updSkip", "") === u.latest || (!$("#upd").hidden && updShown === key))) return;
   updShown = key;
   // после отката кнопка остаётся: возможно, компьютер просто был занят и запуск не уложился в срок
-  const bar = $("#upd"), txt = $("#updText"), news = $("#updNews"), go = $("#updGo"), later = $("#updLater");
-  txt.innerHTML = `Доступна версия <b>${esc(u.latest)}</b> (у вас ${esc(u.current)}), обновить?`;
-  if (u.failed) txt.innerHTML = `Версия <b>${esc(u.latest)}</b> на этом компьютере не запустилась, возвращена ${esc(u.current)}. Попробовать ещё раз?`;
+  const go = $("#updGo"), later = $("#updLater"), news = $("#updNews");
+  updNote = 0;
+  updBar(u.failed ? `Версия <b>${esc(u.latest)}</b> на этом компьютере не запустилась, возвращена ${esc(u.current)}. Попробовать ещё раз?`
+    : `Доступна версия <b>${esc(u.latest)}</b> (у вас ${esc(u.current)}), обновить?`, true);
   const list = (u.news || []).map(esc).join(" · ");  // названия добавленного из «Что нового» релиза
   news.innerHTML = list ? `Что добавлено: ${list}` : "";
   news.hidden = !list;
-  bar.hidden = false;
-  later.onclick = () => { store.set("okno.updSkip", u.latest); bar.hidden = true; };
+  later.onclick = () => { store.set("okno.updSkip", u.latest); $("#upd").hidden = true; };
   go.onclick = async () => {
-    go.disabled = later.disabled = updBusy = true;
-    news.hidden = true;
-    txt.innerHTML = `<span class="msg">Скачиваю версию ${esc(u.latest)} и заменяю файлы…</span>`;
+    if (updBusy) return;
+    updBusy = true;
+    drawUpdate({ stage: "download", version: u.latest });
+    let run;
     try {
-      const r = await fetch("/api/update/apply", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-      const d = await r.json();
-      if (!r.ok) throw new Error(d.error || r.status);
+      const { ok, d } = await post("/api/update/apply");
+      if (!ok) throw new Error(d.error || "программа не приняла запрос");
+      run = d.run;
     } catch (e) {
-      txt.innerHTML = `<span class="err">Не удалось обновить: ${esc(e.message)}</span>`;
-      go.disabled = later.disabled = updBusy = false;
-      return;
+      updBusy = false;
+      return updateFailed(u, e instanceof TypeError ? "программа не отвечает. Запустите её ярлыком «Окно в мир»" : e.message);
     }
-    txt.innerHTML = `<span class="msg">Обновлено, перезапускаю программу…</span>`;
-    go.hidden = later.hidden = true;
-    let down = false;  // ждём, пока старый сервер выключится и новый ответит
-    for (let i = 0; i < 180; i++) {  // с запасом на возврат прежней версии, если новая не запустится (2 минуты)
-      await new Promise(res => setTimeout(res, 1000));
-      try { await fetch("/api/me", { cache: "no-store" }); if (down) return location.reload(); } catch { down = true; }
-    }
-    txt.innerHTML = `<span class="err">Программа не ответила после перезапуска. Запустите её ярлыком «Окно в мир».</span>`;
+    if (updTalk) updTalk.postMessage(1);
+    followUpdate(run);
   };
+}
+function updBar(html, ask = false) {  // текст плашки; ask — с кнопками «Обновить» и «Позже»
+  const t = $("#updText");
+  if (t.innerHTML !== html) t.innerHTML = html;
+  $("#updGo").hidden = $("#updLater").hidden = !ask;
+  $("#updNews").hidden = $("#updProg").hidden = true;
+  $("#upd").hidden = false;
+}
+function updateFailed(u, why) {
+  if (u.available) showUpdate(u, true);  // «Обновить» снова работает
+  else { updBar(""); updNote = 1; }  // версия уже заменена, но не перезапустилась: предлагать нечего, а причину не прячем
+  $("#updNews").hidden = true;
+  $("#updText").innerHTML = `<span class="err">Не удалось обновить: ${esc(why)}.</span>`;
+}
+/* Полоска: доля всей работы. Скачивание — почти всё время, поэтому ему 85%. Процента нет (null) — бегущая полоска. */
+const updMb = n => (n / 1048576).toFixed(1).replace(".", ",");
+function updateStep(p) {
+  const part = p.size ? Math.min(1, p.got / p.size) : 0, ver = p.version ? " " + p.version : "";
+  if (p.stage === "check") return { text: "Проверяю архив…", pc: 87 };
+  if (p.stage === "files") return { text: "Заменяю файлы…", pc: Math.round(90 + part * 6) };
+  if (p.stage === "restart") return { text: "Перезапускаю программу…", pc: null };
+  if (p.stage === "done") return { text: "Готово, открываю страницу…", pc: 100 };
+  return { text: `Скачиваю версию${ver}…`, pc: p.size ? Math.round(part * 85) : null,
+    num: p.got ? updMb(p.got) + (p.size ? " из " + updMb(p.size) : "") + " МБ" : "" };
+}
+function drawUpdate(p) {
+  const s = updateStep(p), b = $("#updBar"), wait = s.pc === null;
+  updNote = 0;
+  updBar(`<span class="doing">${esc(s.text)}</span>`);
+  $("#updProg").hidden = false;
+  b.classList.toggle("wait", wait);
+  b.firstElementChild.style.width = wait ? "" : s.pc + "%";
+  if (wait) b.removeAttribute("aria-valuenow"); else b.setAttribute("aria-valuenow", s.pc);
+  $("#updNum").textContent = [wait ? "" : s.pc + "%", s.num].filter(Boolean).join(" · ");
+}
+/* Ход обновления до перезапуска программы. Новый запуск узнаём по run: выключение можно и не застать. */
+async function followUpdate(run) {
+  updBusy = true;
+  let lost = 0;
+  for (;;) {
+    const u = await updState();
+    if (u && u.run !== run) {
+      drawUpdate({ stage: "done" });
+      return location.reload();
+    }
+    if (u && !u.applying) {
+      updBusy = false;
+      return updateFailed(u, u.fail || "программа остановила обновление");
+    }
+    if (u) { lost = 0; if (u.progress) drawUpdate(u.progress); }
+    else {
+      lost ||= Date.now();  // запас на возврат прежней версии, если новая не запустится (2 минуты); ждать не перестаём
+      if (Date.now() - lost < 5 * 60000) drawUpdate({ stage: "restart" });
+      else updBar(`<span class="err">Программа не ответила после перезапуска. Запустите её ярлыком «Окно в мир».</span>`);
+    }
+    await nap(u ? 400 : 1000);
+  }
+}
+/* Первые секунды новой версии: если она не удержится, вернётся прежняя, и страница должна это заметить. */
+async function watchNew(run) {
+  for (const end = Date.now() + 5 * 60000; Date.now() < end && !updBusy;) {
+    await nap(3000);
+    const u = await updState();
+    if (u && u.run !== run) return location.reload();
+    if (u && !u.pending) return;
+  }
+}
+function updateNote(u) {  // чем кончилось обновление — один раз в каждой вкладке
+  if (!u.updated && !u.returned) return;
+  try {
+    if (sessionStorage.getItem("okno.updNote") === u.run) return;
+    sessionStorage.setItem("okno.updNote", u.run);
+  } catch {}
+  const id = updNote = Date.now();
+  updBar(u.updated ? `Обновлено до версии <b>${esc(u.current)}</b>`
+    : `Версия <b>${esc(u.returned)}</b> не запустилась, вернулась прежняя — ${esc(u.current)}`);
+  setTimeout(() => { if (updNote === id) { updNote = 0; $("#upd").hidden = true; } }, u.updated ? 8000 : 60000);
 }
 
 /* ---------------- старт ---------------- */

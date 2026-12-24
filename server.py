@@ -1615,12 +1615,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(out, ensure_ascii=False).encode("utf-8")
                 return self.send_bytes(200, body, "application/json; charset=utf-8", {"Set-Cookie": cookie % res[1]})
             if path == "/api/update/apply":
-                # скачать релиз, заменить файлы, перезапуститься (ответ уходит до перезапуска)
-                ver, err = updater.apply()
-                if err:
-                    return self.send_json({"error": err}, 500)
-                threading.Thread(target=restart_program, daemon=True).start()
-                return self.send_json({"ok": True, "version": ver})
+                # скачать релиз, заменить файлы, перезапуститься — в фоне; ход страница берёт из /api/update
+                return self.send_json({"ok": True, "run": updater.RUN, "already": not updater.start(restart_program)})
             if path == "/api/update/check":
                 return self.update_check()
             if path == "/api/logout":
@@ -1701,6 +1697,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not self.host_ok() or (path in ("/p", "/warm") and self.foreign_site()):
                 return self.send_bytes(403, b"forbidden", "text/plain")
+            if path == "/" and self.headers.get("User-Agent"):  # браузер, а не ports._get
+                PAGE_CAME.set()
             if path in STATIC:
                 name, ctype = STATIC[path]
                 with open(os.path.join(ROOT, name), "rb") as f:
@@ -1863,6 +1861,15 @@ class Handler(BaseHTTPRequestHandler):
 RESTART = {"fn": None}  # launcher.py ставит сюда свой перезапуск (с закрытием значка в трее)
 
 
+PAGE_CAME = threading.Event()  # после запуска браузер уже загружал страницу
+PAGE_WAIT = 10  # открытая страница стучится раз в 1–3 с, в фоновой вкладке чуть реже
+
+
+def page_came():
+    """После обновления: вернулась ли открытая страница сама. Нет — вкладку закрыли, её надо открыть."""
+    return PAGE_CAME.wait(PAGE_WAIT)
+
+
 def restart_program():
     """Перезапуск после обновления: помощник дожидается нашего выхода и запускает программу заново."""
     time.sleep(0.7)
@@ -1871,8 +1878,8 @@ def restart_program():
         return fn()
     if sys.platform == "win32":  # запуск из консоли: python server.py
         # путь в кавычках: Start-Process отдаёт ArgumentList строкой, а в пути к программе бывают пробелы
-        updater.spawn_relaunch(sys.executable, '"%s"' % os.path.join(ROOT, "server.py"), hidden=False,
-                               port=PORT)
+        args = '"%s"' % os.path.join(ROOT, "server.py") + (" --no-browser" if "--no-browser" in sys.argv else "")
+        updater.spawn_relaunch(sys.executable, args, hidden=False, port=PORT)
         os._exit(0)
     os.environ[ports.RESUME] = str(PORT)
     os.execv(sys.executable, [sys.executable] + sys.argv)
@@ -1887,6 +1894,7 @@ def make_server(sock):
     srv.server_name, srv.server_port = srv.server_address = sock.getsockname()
     srv.daemon_threads = True
     PORT = srv.server_port
+    updater.note_start()
     return srv
 
 
@@ -1904,10 +1912,10 @@ def main():
     threading.Thread(target=startup, daemon=True).start()
     url = ports.url(PORT)
     log("Окно в мир работает:", url, "(закрыть — Ctrl+C)")
-    # после обновления страницу не открываем: она сама ждёт на прежнем порту (если его не успели занять)
+    # после обновления страница сама ждёт на прежнем порту (если его не успели занять)
     waiting = updater.restart_flag_fresh() and got.port == got.asked
-    if browser and not waiting:
-        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    if browser:
+        threading.Timer(1.0, lambda: waiting and page_came() or webbrowser.open(url)).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -5,6 +5,7 @@
 так скачать можно только файл релиза нашего репозитория.
 """
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -42,11 +43,17 @@ BACKUP = os.path.join(CACHE, "update_old")
 PENDING = os.path.join(CACHE, "update_pending.json")
 FAILED = os.path.join(CACHE, "update_failed.json")  # какая версия здесь не запустилась (для плашки)
 START_WAIT = 120
+# Ход обновления для страницы: stage — download (got/size — байты; size 0 — длина неизвестна), check, files
+# (got/size — файлы), restart. Когда программа перезапустилась, страница узнаёт по RUN: он у каждого запуска свой.
+RUN = "%x" % time.time_ns()
+NOTE_FOR = 300  # сколько секунд после запуска рассказывать странице, чем кончилось обновление
 
 _ctx = ssl.create_default_context()
 _lock = threading.Lock()
 _check_lock = threading.Lock()  # к GitHub обращаемся по одному
-_state = {"checking": False, "checked": None, "latest": None, "error": None, "applying": False}
+_state = {"checking": False, "checked": None, "latest": None, "error": None, "applying": False,
+          "progress": None, "fail": None}
+_started = {"at": time.monotonic(), "updated": None, "returned": None}
 
 
 def _log(*a):
@@ -156,7 +163,23 @@ def status():
     return {"current": cur, "latest": latest if avail else None, "available": avail,
             "news": (_state.get("news") or []) if avail else [],
             "failed": avail and _read_json(FAILED).get("version") == latest,
-            "checking": _state["checking"] or _state["checked"] is None, "applying": _state["applying"]}
+            "checking": _state["checking"] or _state["checked"] is None, "applying": _state["applying"],
+            "run": RUN, "progress": _state["progress"], "fail": _state["fail"], "pending": pending(), **_note()}
+
+
+def _note():
+    """Чем кончилось обновление, после которого запущена программа: updated — с какой версии обновились,
+    returned — какая версия не запустилась."""
+    fresh = time.monotonic() - _started["at"] < NOTE_FOR
+    return {k: _started[k] if fresh else None for k in ("updated", "returned")}
+
+
+def note_start():
+    """Запоминает, что было перед этим запуском. Вызывать до confirm() и restart_flag_fresh()."""
+    new, bad = _read_json(PENDING), _read_json(FAILED)
+    _started["at"] = time.monotonic()
+    _started["updated"] = new.get("from") if new and _ver(new.get("tag")) == _ver(current()) else None
+    _started["returned"] = bad.get("version") if bad and not new and restarting() else None
 
 
 def start_background():
@@ -194,17 +217,39 @@ def _remove(path):
         pass
 
 
+CUT = "связь оборвалась, архив скачан не полностью. Проверьте интернет и попробуйте ещё раз"
+
+
+def _progress(stage, got=0, size=0):
+    _state["progress"] = {"stage": stage, "got": got, "size": size, "version": (_state["progress"] or {}).get("version")}
+
+
 def _download(tag, sha256=None):
-    buf, total = io.BytesIO(), 0
-    with _get(ZIP_URL.format(tag=tag), timeout=60) as r:
-        while True:
-            chunk = r.read(256 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_ZIP:
-                raise ValueError("архив слишком большой")
-            buf.write(chunk)
+    buf, total, size = io.BytesIO(), 0, 0
+    _progress("download")
+    try:
+        with _get(ZIP_URL.format(tag=tag), timeout=60) as r:
+            try:
+                size = max(0, int(r.headers.get("Content-Length") or 0))
+            except (AttributeError, ValueError):
+                pass
+            while True:
+                chunk = r.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_ZIP:
+                    raise ValueError("архив слишком большой")
+                buf.write(chunk)
+                _progress("download", total, max(size, total) if size else 0)
+    except urllib.error.HTTPError as e:
+        raise ValueError(f"GitHub не отдал архив (ошибка {e.code}), попробуйте позже") from e
+    except (OSError, http.client.HTTPException) as e:
+        _log("скачивание:", e)
+        raise ValueError(CUT if total else "нет связи с GitHub, проверьте интернет") from e
+    if total < size:  # http.client об обрыве молчит: read(n) просто отдаёт меньше
+        raise ValueError(CUT)
+    _progress("check")
     if sha256 and hashlib.sha256(buf.getbuffer()).hexdigest() != sha256:
         raise ValueError("контрольная сумма архива не совпала, файлы не тронуты")
     return buf
@@ -240,7 +285,10 @@ def install(tag, sha256=None):
     """Скачивает ZIP релиза, сверяет контрольную сумму (если известна) и заменяет файлы. При сбое возвращает старые.
     Бросает исключение при ошибке. Прежние файлы остаются в BACKUP до первого удачного запуска новой версии."""
     old_ver = current()
-    zf = zipfile.ZipFile(_download(tag, sha256))
+    try:
+        zf = zipfile.ZipFile(_download(tag, sha256))
+    except zipfile.BadZipFile as e:
+        raise ValueError("архив повреждён, файлы не тронуты") from e
     plan = _plan(zf)
     stage, backup = os.path.join(CACHE, "update_new"), BACKUP
     _remove(PENDING)
@@ -254,7 +302,8 @@ def install(tag, sha256=None):
             shutil.copyfileobj(src, f)
     done, added = [], []
     try:
-        for _, rel in plan:
+        for n, (_, rel) in enumerate(plan):
+            _progress("files", n, len(plan))
             dst, new = os.path.join(ROOT, rel), os.path.join(stage, rel)
             if os.path.exists(dst):
                 bk = os.path.join(backup, rel)
@@ -321,24 +370,61 @@ def rollback(root):
     return True
 
 
-def apply():
-    """Проверяет релиз заново и устанавливает. Возвращает (версия, None) или (None, текст ошибки)."""
+def _take():
+    """Занимает обновление: второе одновременно не начнётся."""
     with _lock:
         if _state["applying"]:
-            return None, "обновление уже идёт"
-        _state["applying"] = True
+            return False
+        _state.update(applying=True, fail=None, progress={"stage": "download", "got": 0, "size": 0, "version": _state["latest"]})
+        return True
+
+
+def _work(restart=None):
+    ver = err = None
     try:
         err = check()
         st = status()
         if err or not st["available"]:
-            return None, err or "новой версии нет"
-        install(_state["tag"], _state.get("sha256"))
-        return st["latest"], None
+            err = err or "новой версии нет"
+        else:
+            _state["progress"]["version"] = st["latest"]
+            install(_state["tag"], _state.get("sha256"))
+            ver = st["latest"]
+    except OSError as e:
+        _log("ошибка установки:", e)
+        err = "не удалось заменить файлы, прежние возвращены (%s)" % (e.strerror or e)
     except Exception as e:
         _log("ошибка установки:", e)
-        return None, "не удалось обновить: " + str(e)[:200]
-    finally:
-        _state["applying"] = False
+        err = str(e)[:200]
+    if ver and restart:
+        _progress("restart")
+        try:
+            restart()  # отсюда программа уходит на перезапуск
+        except Exception as e:
+            _log("перезапуск:", e)
+        err = f"версия {ver} установлена, но перезапустить программу не вышло. Закройте её и запустите снова"
+    _state.update(applying=False, progress=None, fail=err)
+    return (None, err) if err else (ver, None)
+
+
+def apply():
+    """Проверяет релиз заново и устанавливает. Возвращает (версия, None) или (None, текст ошибки)."""
+    return _work() if _take() else (None, "обновление уже идёт")
+
+
+def start(restart):
+    """То же в фоне, потом перезапуск; ход — в status(). False — обновление уже идёт."""
+    if not _take():
+        return False
+    threading.Thread(target=_work, args=(restart,), daemon=True, name="update").start()
+    return True
+
+
+def wait_files(sec=20):
+    """Выходят из программы посреди замены файлов: даём её закончить, иначе останется смесь двух версий."""
+    end = time.monotonic() + sec
+    while (_state["progress"] or {}).get("stage") == "files" and time.monotonic() < end:
+        time.sleep(0.1)
 
 
 # ---------------------------------------------------------------- перезапуск
@@ -352,8 +438,8 @@ def restarting():
 
 
 def restart_flag_fresh():
-    """Был перезапуск после обновления (метка свежая)? Метка снимается. Тогда новую вкладку не открываем:
-    открытая страница сама перезагрузится."""
+    """Был перезапуск после обновления (метка свежая)? Метка снимается. Тогда новую вкладку сразу не открываем:
+    открытая страница сама перезагрузится (а не пришла — server.page_came — всё-таки откроем)."""
     fresh = restarting()
     try:
         os.remove(RESTART_FLAG)

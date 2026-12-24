@@ -78,7 +78,9 @@ class Update(unittest.TestCase):
         p = mock.patch.object(updater, "_get", self.fake_get)
         p.start()
         self.addCleanup(p.stop)
-        updater._state.update(checking=False, checked=None, latest=None, error=None, applying=False)
+        p = mock.patch.dict(updater._state, checking=False, checked=None, latest=None, error=None, applying=False, progress=None, fail=None)
+        p.start()
+        self.addCleanup(p.stop)
 
     def fake_get(self, url, timeout=20):
         return io.BytesIO(json.dumps(self.rel).encode() if url == updater.API_URL else self.zip)
@@ -155,6 +157,122 @@ class Update(unittest.TestCase):
             self.assertIsNone(updater.apply()[0])
         self.assertEqual([self.read(x) for x in ("server.py", "launcher.py", "index.html", "VERSION")], ["old"] * 3 + ["1.0"])
         self.assertFalse(updater.pending())
+
+    def slow_get(self, size, parts, seen):
+        """Архив приходит частями; size — Content-Length (None — не прислали), часть-исключение — обрыв."""
+        parts = iter(parts)
+
+        class Resp(io.BytesIO):
+            headers = {"Content-Length": str(size)} if size is not None else {}
+
+            def read(self, n=-1):
+                seen.append(dict(updater.status()["progress"]))
+                x = next(parts, b"")
+                if isinstance(x, Exception):
+                    raise x
+                return x
+        return mock.patch.object(updater, "_get", lambda url, timeout=20: self.fake_get(url) if url == updater.API_URL else Resp())
+
+    def test_progress(self):
+        z, seen, stages = self.zip, [], []
+        real = updater._progress
+
+        def spy(stage, got=0, size=0):
+            stages.append(stage)
+            real(stage, got, size)
+        with self.slow_get(len(z), [z[:100], z[100:]], seen), mock.patch.object(updater, "_progress", spy):
+            self.assertEqual(updater.apply(), ("2.0", None))
+        self.assertEqual([(p["stage"], p["got"], p["size"], p["version"]) for p in seen],
+                         [("download", 0, 0, "2.0"), ("download", 100, len(z), "2.0"), ("download", len(z), len(z), "2.0")])
+        self.assertEqual(list(dict.fromkeys(stages)), ["download", "check", "files"])
+        st = updater.status()
+        self.assertEqual((st["applying"], st["progress"], st["fail"]), (False, None, None))
+
+    def test_progress_without_length(self):
+        seen = []
+        with self.slow_get(None, [self.zip[:100], self.zip[100:]], seen):
+            self.assertEqual(updater.apply(), ("2.0", None))
+        self.assertEqual([(p["got"], p["size"]) for p in seen], [(0, 0), (100, 0), (len(self.zip), 0)])
+
+    def test_broken_download_is_clear_and_retry_works(self):
+        z = self.zip
+        self.rel["assets"] = []  # без контрольной суммы обрыв тоже должен быть замечен
+        for parts, part in (([z[:100]], "оборвалась"), ([z[:100], ConnectionResetError(10054, "reset")], "оборвалась"),
+                            ([TimeoutError()], "нет связи"), ([b"x" * len(z)], "повреждён")):
+            with self.slow_get(len(z), parts, []):
+                ver, err = updater.apply()
+            self.assertIsNone(ver)
+            self.assertIn(part, err)
+            st = updater.status()
+            self.assertEqual((st["fail"], st["applying"], st["progress"], st["available"]), (err, False, None, True))
+            self.assertEqual((self.read("server.py"), self.read("VERSION"), updater.pending()), ("old", "1.0", False))
+        self.assertEqual(updater.apply(), ("2.0", None))
+        self.assertIsNone(updater.status()["fail"])
+
+    def test_second_press_does_not_start_again(self):
+        go, restarted, asked = threading.Event(), threading.Event(), []
+
+        def get(url, timeout=20):
+            if url != updater.API_URL:
+                asked.append(url)
+                go.wait(10)
+            return self.fake_get(url)
+
+        def restart():  # программа ушла на перезапуск и сюда уже не вернётся
+            restarted.set()
+            stop.wait(10)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        with mock.patch.object(updater, "_get", get):
+            self.assertTrue(updater.start(restart))
+            self.assertFalse(updater.start(restart))
+            self.assertEqual(updater.apply(), (None, "обновление уже идёт"))
+            go.set()
+            self.assertTrue(restarted.wait(10))
+            self.assertEqual((updater.status()["progress"]["stage"], updater.status()["applying"]), ("restart", True))
+            self.assertFalse(updater.start(restart))  # файлы заменены, ждём перезапуска — тоже занято
+        self.assertEqual(len(asked), 1)
+
+    def test_restart_failed(self):
+        for restart in (mock.Mock(side_effect=OSError("нет powershell")), mock.Mock()):
+            self.write("VERSION", "1.0")
+            self.assertTrue(updater._take())
+            self.assertIn("Закройте её и запустите снова", updater._work(restart)[1])
+            restart.assert_called_once()
+            self.assertFalse(updater.status()["applying"])
+            self.assertTrue(updater.pending())  # подтвердит новая версия, когда её запустят
+
+    def test_page_learns_how_it_ended(self):
+        with mock.patch.dict(updater._started), mock.patch.object(updater, "restarting", return_value=True):
+            def note():
+                updater.note_start()
+                st = updater.status()
+                return st["updated"], st["returned"]
+            self.assertEqual(note(), (None, None))
+            updater.apply()
+            self.assertEqual(note(), ("1.0", None))
+            updater.confirm()  # новая версия подтвердила запуск — странице это знать всё равно надо
+            self.assertEqual(updater.status()["updated"], "1.0")
+            updater._started["at"] -= updater.NOTE_FOR + 1
+            self.assertIsNone(updater.status()["updated"])
+            self.write("VERSION", "1.0")
+            updater.apply()
+            updater.rollback(self.root)
+            self.assertEqual(note(), (None, "2.0"))
+            with mock.patch.object(updater, "restarting", return_value=False):  # обычный запуск позже
+                self.assertEqual(note(), (None, None))
+
+    def test_quit_waits_for_files(self):
+        naps = []
+
+        def nap(sec):
+            naps.append(sec)
+            updater._progress("restart")
+        with mock.patch.object(updater.time, "sleep", nap):
+            for stage, n in (("download", 0), ("files", 1), ("restart", 1)):
+                updater._progress(stage)
+                updater.wait_files()
+                self.assertEqual(len(naps), n, stage)
 
     def test_dangerous_paths(self):
         for bad in ("../evil.py", "a/../../evil.py", "C:/evil.py"):
@@ -240,6 +358,21 @@ class CheckNow(unittest.TestCase):
             self.assertEqual(self.req(**h)[0], 403, h)
         self.assertEqual(self.req("GET")[0], 404)
         self.assertEqual(self.asked, 0)
+
+    def test_apply_answers_at_once(self):
+        with mock.patch.object(updater, "start", side_effect=[True, False]) as start:
+            got = [self.req(path="/api/update/apply") for _ in range(2)]
+        self.assertEqual(got, [(200, {"ok": True, "run": updater.RUN, "already": x}) for x in (False, True)])
+        start.assert_called_with(server.restart_program)
+
+    def test_closed_page_is_noticed(self):
+        with mock.patch.object(server, "PAGE_WAIT", 0.05):
+            server.PAGE_CAME.clear()
+            self.req("GET", "/api/update", User_Agent="Mozilla/5.0")
+            self.req("GET", "/")  # так себя проверяет сама программа (ports)
+            self.assertFalse(server.page_came())
+            self.req("GET", "/", User_Agent="Mozilla/5.0")
+            self.assertTrue(server.page_came())
 
     def test_page_waits_for_first_answer(self):
         self.assertTrue(self.req("GET", "/api/update")[1]["checking"])

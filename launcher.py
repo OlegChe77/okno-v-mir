@@ -75,7 +75,8 @@ class App:
             import updater
             server.RESTART["fn"] = self.restart_after_update
             if updater.restart_flag_fresh() and self.got.port == self.got.asked:
-                logging.info("перезапуск после обновления: страница обновится сама")
+                logging.info("перезапуск после обновления: жду открытую страницу")
+                threading.Thread(target=self.open_if_closed, args=(server.page_came,), daemon=True).start()
             else:
                 self.open_browser()
             time.sleep(0.8)
@@ -84,6 +85,13 @@ class App:
             self.error = "Программа не запустилась:\n\n" + traceback.format_exc(limit=3)[-600:]
         finally:
             splash.done.set()
+
+    def open_if_closed(self, page_came) -> None:
+        if page_came():
+            logging.info("страница обновилась сама")
+        else:                             # вкладку закрыли, пока шло обновление
+            logging.info("открытой страницы нет — открываю браузер")
+            self.open_browser()
 
     def restart_after_update(self) -> None:
         """Файлы уже заменены: помощник дождётся нашего выхода и снова запустит start.bat."""
@@ -100,6 +108,7 @@ class App:
     def quit(self, force: bool = False) -> bool:
         logging.info("выход")
         import updater
+        updater.wait_files()
         if self.srv and not self.updating and updater.pending():    # вышли сами сразу после обновления — это не сбой, откат не нужен
             updater.confirm()
         if self.srv:
