@@ -55,6 +55,36 @@ TESTS = {
     "пересборка: 18+ и обычный канал не подменяют друг друга": r"""
         const old = cat(tv("A", "http://a", [], { ad: 1 })); const now = mergeCatalog(old, cat(tv("A", "http://a")));
         assert.ok(now[0] !== old[0]);""",
+    "избранное: тёзка из своего списка не мешает узнать канал": r"""
+        favs.add("http://a"); favInfo["http://a"] = { n: "A", c: "RU", k: "tv", a: [] };
+        ITEMS = cat(tv("A", "http://new"), tv("A", "http://my", [], { own: 1, my: ["x"] })); resolveFavs();
+        assert.deepEqual([...favs], ["http://new"]);
+        favs.clear(); favs.add("http://my"); favInfo = {}; resolveFavs(); assert.equal(favInfo["http://my"].own, 1);""",
+    "свой список добавлен и удалён: каналы каталога те же, играющий свой канал доигрывает": r"""
+        const [a] = ITEMS = cat(tv("A", "http://a")); ITEMS = mergeCatalog(ITEMS, cat(tv("A", "http://a"), tv("A", "http://my", [], { own: 1 })));
+        const m = ITEMS[1]; curV = vlist(m)[0]; assert.ok(ITEMS[0] === a && m.own);
+        ITEMS = mergeCatalog(ITEMS, cat(tv("A", "http://a"))); assert.ok(ITEMS[0] === a && a.u === "http://a" && curV._it === m && m.id < 0);""",
+    "подписи качества": r"""
+        const L = (height, bitrate, x = {}) => ({ height, bitrate, videoCodec: "avc1", ...x });
+        assert.deepEqual(levelNames([L(360, 8e5), L(720, 2e6), L(1080, 4e6), L(1080, 6.5e6)]), ["360p", "720p", "1080p · 4 Мбит/с", "1080p · 6,5 Мбит/с"]);
+        assert.deepEqual(levelNames([L(0, 1.5e6), L(0, 0), L(0, 64e3, { videoCodec: "", audioCodec: "mp4a" })]), ["1,5 Мбит/с", "Уровень 2", "Только звук"]);""",
+    "подписи дорожек": r"""
+        assert.deepEqual(trackNames([{ lang: "ru", name: "Русский" }, { lang: "en", name: "Original" }, { name: "" }, { lang: "und", name: "X" }, { lang: "ru", name: "ru" }]),
+          ["Русский 1", "Английский (Original)", "Дорожка 3", "X", "Русский 5"]);""",
+    "таймер сна останавливает всё и ничего не включает сам": r"""
+        const log = [], bt = { lastElementChild: { textContent: "" }, classList: { toggle() {} } }, wk = {};
+        const $ = s => s === "#wake" ? wk : bt, sessionStorage = { setItem() {}, removeItem() {} }, setInterval = () => 1, clearInterval = () => {};
+        let current = { n: "A" }, playToken = 5, skipChain = 1, mode = "all"; curV = {};
+        const closeMenu = () => {}, closePip = () => log.push("pip"), destroyWall = () => log.push("wall"), stopPlayback = () => log.push("stop"),
+          syncControls = () => {}, msg = () => {}, allowed = () => true, play = it => log.push("play " + it.n), buildWall = () => log.push("build"), randomPick = () => log.push("random");
+        SLEEP_CODE
+        setSleep(Date.now() + 30 * 60000); assert.equal(bt.lastElementChild.textContent, "Сон через 30 мин"); assert.deepEqual(log, []);
+        setSleep(Date.now() + 59000); assert.match(bt.lastElementChild.textContent, /^Сон через 5\d с$/);
+        setSleep(0); assert.equal(bt.lastElementChild.textContent, "Таймер сна"); assert.equal(asleep, false);
+        sleepAt = Date.now() - 1; sleepTick();
+        assert.deepEqual(log, ["pip", "wall", "stop"]); assert.ok(asleep && playToken === 6 && curV === null && sleepAt === 0 && wk.hidden === false);
+        sleepTick(); assert.equal(log.length, 3); wakeUp(); assert.equal(log[3], "play A"); assert.equal(asleep, false);
+        mode = "wall"; wakeUp(); assert.equal(log[4], "build");""",
     "пересборка: устаревшие поля не остаются": r"""
         const old = cat(tv("A", "http://a", [], { ua: "X", kr: 3 })); const now = mergeCatalog(old, cat(tv("A", "http://a")));
         assert.ok(now[0] === old[0] && !now[0].ua && !now[0].kr);""",
@@ -76,9 +106,11 @@ class Page(unittest.TestCase):
         with open(os.path.join(REPO, "index.html"), encoding="utf-8") as f:
             html = f.read()
         parts = [block(html, 'const favs = new Set(', "const isFav ="), block(html, "function makeVars(it)", "// Отметка «не ответил»"),
-                 block(html, "let goneId = 0;", "async function swapCatalog()")]
+                 block(html, "let goneId = 0;", "async function swapCatalog()"),
+                 block(html, "const mbit = ", "const hlsLevels = ")]
+        sleep = block(html, "const SLEEP_MIN", '$("#wake").onclick')
         body = "".join("{ favs.clear(); favInfo = {}; tiles = []; curV = null;\n try {%s\n} catch (e) { console.error(%r); throw e; } }\n"
-                       % (code, name) for name, code in TESTS.items())
+                       % (code.replace("SLEEP_CODE", sleep), name) for name, code in TESTS.items())
         self.run_js(SETUP + "\n".join(parts) + body)
 
     def test_syntax(self):
