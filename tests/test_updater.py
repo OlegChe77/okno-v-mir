@@ -1,5 +1,6 @@
 """Самообновление: контрольная сумма, замена файлов, подтверждение запуска и возврат прежней версии."""
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -7,11 +8,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
 from unittest import mock
 
-from common import BASE, updater
+from common import BASE, server, updater
 
 SRC = os.path.join(os.path.dirname(updater.__file__), "updater.py")
 
@@ -73,7 +78,7 @@ class Update(unittest.TestCase):
         p = mock.patch.object(updater, "_get", self.fake_get)
         p.start()
         self.addCleanup(p.stop)
-        updater._state.update(checking=False, latest=None, error=None, applying=False)
+        updater._state.update(checking=False, checked=None, latest=None, error=None, applying=False)
 
     def fake_get(self, url, timeout=20):
         return io.BytesIO(json.dumps(self.rel).encode() if url == updater.API_URL else self.zip)
@@ -155,6 +160,113 @@ class Update(unittest.TestCase):
         for bad in ("../evil.py", "a/../../evil.py", "C:/evil.py"):
             with self.assertRaises(ValueError):
                 updater._plan(zipfile.ZipFile(io.BytesIO(make_zip(dict(NEW, **{bad: "x"})))))
+
+
+class CheckNow(unittest.TestCase):
+    """Проверка по нажатию на номер версии и расписание проверок."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+
+    def setUp(self):
+        self.asked, self.answer = 0, "v99.0"
+        for p in (mock.patch.object(updater, "_get", self.fake_get), mock.patch.dict(updater._state, checking=False, checked=None,
+                                                                                     latest=None, error=None, applying=False)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fake_get(self, url, timeout=20):
+        self.asked += 1
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return io.BytesIO(json.dumps({"tag_name": self.answer}).encode())
+
+    def req(self, method="POST", path="/api/update/check", **headers):
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
+        h = {"Content-Type": "application/json"}
+        h.update({k.replace("_", "-"): v for k, v in headers.items()})
+        c.request(method, path, "{}" if method == "POST" else None, h)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, json.loads(data) if data[:1] == b"{" else data.decode("utf-8")
+
+    def later(self):
+        updater._state["checked"] -= updater.CHECK_GAP + 1
+
+    def test_answers(self):
+        st, d = self.req()
+        self.assertEqual((st, d["available"], d["latest"], d["current"], d["error"]), (200, True, "99.0", updater.current(), None))
+        self.answer = "v" + updater.current()
+        self.later()
+        d = self.req()[1]
+        self.assertEqual((d["available"], d["latest"], d["error"], d["checking"]), (False, None, None, False))
+
+    def test_errors_are_clear_and_known_update_stays(self):
+        for e, part in ((urllib.error.URLError("getaddrinfo failed"), "нет связи"), (TimeoutError(), "нет связи"),
+                        (urllib.error.HTTPError("u", 403, "rate limit", {}, None), "ограничил"),
+                        (urllib.error.HTTPError("u", 502, "bad", {}, None), "502"), (ValueError("x"), "непонятный")):
+            self.answer = e
+            updater._state["checked"] = None
+            d = self.req()[1]
+            self.assertIn(part, d["error"])
+            self.assertFalse(d["available"])
+        self.answer = "v99.0"
+        self.later()
+        self.assertIsNone(self.req()[1]["error"])
+        self.answer = TimeoutError()
+        self.later()
+        d = self.req()[1]
+        self.assertTrue(d["available"] and d["error"])
+
+    def test_not_too_often(self):
+        with ThreadPoolExecutor(8) as ex:
+            got = list(ex.map(lambda _: self.req()[1]["latest"], range(8)))
+        self.assertEqual((got, self.asked), (["99.0"] * 8, 1))
+        self.later()
+        self.req()
+        self.assertEqual(self.asked, 2)
+
+    def test_other_sites_are_rejected(self):
+        for h in ({"Origin": "http://evil.com"}, {"Origin": "http://127.0.0.1:1"}, {"Sec_Fetch_Site": "cross-site"},
+                  {"Host": "evil.com"}, {"Content_Type": "text/plain"}):
+            self.assertEqual(self.req(**h)[0], 403, h)
+        self.assertEqual(self.req("GET")[0], 404)
+        self.assertEqual(self.asked, 0)
+
+    def test_page_waits_for_first_answer(self):
+        self.assertTrue(self.req("GET", "/api/update")[1]["checking"])
+        updater.check()
+        self.assertFalse(self.req("GET", "/api/update")[1]["checking"])
+
+    def test_schedule(self):
+        class Stop(Exception):
+            pass
+        naps = []
+
+        def nap(sec):
+            naps.append((self.asked, sec))
+            if len(naps) == 4:
+                raise Stop
+        with mock.patch.object(updater.threading, "Thread") as th, mock.patch.object(updater.time, "sleep", nap):
+            updater.start_background()
+            with self.assertRaises(Stop):
+                th.call_args.kwargs["target"]()
+        self.assertEqual(naps, [(1, updater.RECHECK_SOON), (2, updater.RECHECK), (3, updater.RECHECK), (4, updater.RECHECK)])
+        self.assertTrue(120 <= updater.RECHECK_SOON <= 600 and 3600 <= updater.RECHECK <= 7200)
+
+    def test_help_shows_version(self):
+        st, page = self.req("GET", "/help")
+        self.assertEqual(st, 200)
+        self.assertIn("версия " + updater.current(), page)
+        self.assertNotIn("{{", page)
 
 
 if __name__ == "__main__":

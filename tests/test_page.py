@@ -85,6 +85,24 @@ TESTS = {
         assert.deepEqual(log, ["pip", "wall", "stop"]); assert.ok(asleep && playToken === 6 && curV === null && sleepAt === 0 && wk.hidden === false);
         sleepTick(); assert.equal(log.length, 3); wakeUp(); assert.equal(log[3], "play A"); assert.equal(asleep, false);
         mode = "wall"; wakeUp(); assert.equal(log[4], "build");""",
+    "номер версии и плашка обновления": r"""
+        const els = {}, el = () => ({ hidden: true, textContent: "", innerHTML: "", classList: { toggle(c, on) { this.err = on; } }, style: {}, getBoundingClientRect: () => ({ left: 0, top: 0, bottom: 0 }) });
+        const $ = s => els[s] ||= el(), esc = s => String(s), setTimeout = () => 1, clearTimeout = () => {};
+        let get = {}, ans = {}, sent = [];
+        const fetch = async () => ({ json: async () => get }), post = async p => { sent.push(p); if (ans instanceof Error) throw ans; return { ok: true, d: ans }; };
+        UPDATE_CODE
+        const no = { current: "1.8", latest: null, available: false }, yes = { current: "1.8", latest: "1.9", available: true, news: [] };
+        const bar = $("#upd"), m = $("#verMsg");
+        get = no; await checkUpdate(); assert.equal($("#ver").textContent, "версия 1.8"); assert.ok(bar.hidden);
+        get = yes; await checkUpdate(); assert.ok(!bar.hidden); assert.match($("#updText").innerHTML, /1\.9/);
+        $("#updLater").onclick(); await checkUpdate(); assert.ok(bar.hidden);                    // «Позже» помним
+        ans = { ...yes, error: null }; await askUpdate(); assert.ok(!bar.hidden && m.textContent === "");  // а по нажатию показываем
+        get = no; await checkUpdate(); assert.ok(bar.hidden);
+        ans = { ...no, error: null }; const p = askUpdate(); assert.equal(m.textContent, "Проверяю…"); await askUpdate(); await p;
+        assert.equal(m.textContent, "У вас последняя версия"); assert.equal(sent.length, 2);      // второе нажатие, пока идёт проверка, лишнего запроса не шлёт
+        ans = { ...no, error: "нет связи с GitHub" }; await askUpdate(); assert.match(m.textContent, /нет связи/); assert.ok(m.classList.err);
+        ans = new Error("x"); await askUpdate(); assert.match(m.textContent, /не отвечает/);
+        ans = { ...no, error: null }; await askUpdate(); assert.ok(!m.classList.err);""",
     "пересборка: устаревшие поля не остаются": r"""
         const old = cat(tv("A", "http://a", [], { ua: "X", kr: 3 })); const now = mergeCatalog(old, cat(tv("A", "http://a")));
         assert.ok(now[0] === old[0] && !now[0].ua && !now[0].kr);""",
@@ -109,9 +127,10 @@ class Page(unittest.TestCase):
                  block(html, "let goneId = 0;", "async function swapCatalog()"),
                  block(html, "const mbit = ", "const hlsLevels = ")]
         sleep = block(html, "const SLEEP_MIN", '$("#wake").onclick')
+        update = block(html, "const UPD_POLL", "/* ---------------- старт")
         body = "".join("{ favs.clear(); favInfo = {}; tiles = []; curV = null;\n try {%s\n} catch (e) { console.error(%r); throw e; } }\n"
-                       % (code.replace("SLEEP_CODE", sleep), name) for name, code in TESTS.items())
-        self.run_js(SETUP + "\n".join(parts) + body)
+                       % (code.replace("SLEEP_CODE", sleep).replace("UPDATE_CODE", update), name) for name, code in TESTS.items())
+        self.run_js(SETUP + "\n".join(parts) + "(async () => {" + body + "})().catch(e => { console.error(e); process.exit(1); });")
 
     def test_syntax(self):
         for name in ("index.html", "help.html"):

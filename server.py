@@ -1621,6 +1621,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": err}, 500)
                 threading.Thread(target=restart_program, daemon=True).start()
                 return self.send_json({"ok": True, "version": ver})
+            if path == "/api/update/check":
+                return self.update_check()
             if path == "/api/logout":
                 ACCOUNTS.logout(self.token())
                 return self.send_bytes(200, b'{"user":null}', "application/json; charset=utf-8",
@@ -1628,6 +1630,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "нет такого запроса"}, 404)
         except Exception:
             return self.send_json({"error": "некорректный запрос"}, 400)
+
+    def update_check(self):
+        """Нажали на номер версии: спросить GitHub сейчас. Проверки do_POST уже пройдены."""
+        if self.foreign_site():
+            return self.send_json({"error": "запрос отклонён"}, 403)
+        try:
+            return self.send_json(updater.check_now())
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return None  # страница закрылась, не дождавшись ответа
 
     def read_body(self, limit):
         """Тело запроса или None, если оно пустое или больше limit."""
@@ -1696,7 +1707,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_bytes(200, f.read(), ctype)
             if path in ("/help", "/help.html"):
                 with open(os.path.join(ROOT, "help.html"), "rb") as f:
-                    return self.send_bytes(200, f.read(), "text/html; charset=utf-8")
+                    body = f.read().replace(b"{{VERSION}}", updater.current().encode("ascii"))
+                return self.send_bytes(200, body, "text/html; charset=utf-8")
             if path in PLAYERS:
                 try:
                     data = player_js(*PLAYERS[path])

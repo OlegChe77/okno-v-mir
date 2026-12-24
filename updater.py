@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -30,7 +31,10 @@ KEEP = {"cache", "python", "python.tmp", "keys.json", "extra_sources.json", ".gi
 MAX_ZIP = 100 * 1024 * 1024
 MAX_UNPACKED = 300 * 1024 * 1024
 RESTART_FLAG = os.path.join(CACHE, "update_restart")  # «после обновления не открывать новую вкладку»
-RECHECK = 12 * 3600
+# Сразу после выхода релиза GitHub может ещё отвечать прежним номером, поэтому первую проверку скоро повторяем.
+RECHECK_SOON = 5 * 60
+RECHECK = 3600
+CHECK_GAP = 10  # проверка по нажатию — не чаще, иначе упрёмся в лимит GitHub (60 запросов в час без ключа)
 # Откат: до первого удачного запуска новой версии прежние файлы лежат в BACKUP, а PENDING описывает замену
 # {"tag","from","replaced":[…],"added":[…]}. Помощник перезапуска ждёт, пока новая версия уберёт PENDING (confirm);
 # не дождался START_WAIT секунд — возвращает прежние файлы (rollback) и запускает программу снова.
@@ -41,7 +45,8 @@ START_WAIT = 120
 
 _ctx = ssl.create_default_context()
 _lock = threading.Lock()
-_state = {"checking": False, "latest": None, "error": None, "applying": False}
+_check_lock = threading.Lock()  # к GitHub обращаемся по одному
+_state = {"checking": False, "checked": None, "latest": None, "error": None, "applying": False}
 
 
 def _log(*a):
@@ -101,12 +106,29 @@ def _digest(rel):
     return None
 
 
-def check():
-    """Спрашивает GitHub про последний релиз. Результат — в состоянии (см. status)."""
-    with _lock:
-        if _state["checking"]:
-            return
-        _state["checking"] = True
+def _why(e):
+    """Причина неудачной проверки — словами для человека."""
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code in (403, 429):
+            return "GitHub временно ограничил число проверок, попробуйте через час"
+        return f"GitHub ответил ошибкой {e.code}, попробуйте позже"
+    if isinstance(e, OSError):  # сюда же URLError, обрыв и истёкшее время ожидания
+        return "нет связи с GitHub, проверьте интернет"
+    return "GitHub прислал непонятный ответ, попробуйте позже"
+
+
+def check(gap=0):
+    """Спрашивает GitHub про последний релиз. Результат — в состоянии (см. status), возвращает текст ошибки или None.
+    Если проверка уже идёт, дожидается её; моложе gap секунд — берёт её ответ, а не спрашивает снова."""
+    with _check_lock:
+        at = _state["checked"]
+        if not (gap and at is not None and time.monotonic() - at < gap):
+            _state["checking"] = True
+            _ask()
+        return _state["error"]
+
+
+def _ask():
     try:
         with _get(API_URL) as r:
             rel = json.loads(r.read(1_000_000).decode("utf-8"))
@@ -116,10 +138,16 @@ def check():
         _state.update(latest=tag.lstrip("v"), tag=tag, error=None, news=_news(rel.get("body")), sha256=_digest(rel))
         _log("текущая", current(), "последняя", tag)
     except Exception as e:  # нет сети, лимит GitHub и т. п. — не страшно, проверим позже
-        _state["error"] = str(e)[:200]
+        _state["error"] = _why(e)
         _log("не удалось проверить:", e)
     finally:
-        _state["checking"] = False
+        _state.update(checking=False, checked=time.monotonic())
+
+
+def check_now():
+    """Проверка по нажатию на номер версии: то же, что status(), и текст ошибки, если проверить не удалось."""
+    err = check(CHECK_GAP)
+    return dict(status(), error=err)
 
 
 def status():
@@ -128,12 +156,14 @@ def status():
     return {"current": cur, "latest": latest if avail else None, "available": avail,
             "news": (_state.get("news") or []) if avail else [],
             "failed": avail and _read_json(FAILED).get("version") == latest,
-            "checking": _state["checking"], "applying": _state["applying"]}
+            "checking": _state["checking"] or _state["checked"] is None, "applying": _state["applying"]}
 
 
 def start_background():
-    """Проверка при запуске и дальше раз в 12 часов — в фоне, на работу программы не влияет."""
+    """Проверка при запуске, ещё одна через несколько минут и дальше раз в час — в фоне, на работу не влияет."""
     def loop():
+        check()
+        time.sleep(RECHECK_SOON)
         while True:
             check()
             time.sleep(RECHECK)
@@ -298,11 +328,10 @@ def apply():
             return None, "обновление уже идёт"
         _state["applying"] = True
     try:
-        _state["latest"] = None
-        check()
+        err = check()
         st = status()
-        if not st["available"]:
-            return None, _state["error"] or "новой версии нет"
+        if err or not st["available"]:
+            return None, err or "новой версии нет"
         install(_state["tag"], _state.get("sha256"))
         return st["latest"], None
     except Exception as e:

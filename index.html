@@ -39,12 +39,20 @@
 
   /* ---------- шапка ---------- */
   .top {
-    display: flex; align-items: center; gap: 14px; padding: 10px 16px;
+    position: relative; display: flex; align-items: center; gap: 14px; padding: 10px 16px;
     border-bottom: 1px solid var(--line); background: linear-gradient(180deg, #0f1522, var(--bg));
     flex-wrap: wrap;
   }
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: .2px; white-space: nowrap; }
   .brand .logo { width: 36px; height: 36px; flex: none; display: block; }
+  .bname { display: flex; flex-direction: column; align-items: flex-start; line-height: 1.15; }
+  .ver { border: 0; background: none; margin: 0 -4px -3px; padding: 1px 4px 3px; border-radius: 5px; cursor: pointer;
+    font-size: 12px; font-weight: 400; letter-spacing: 0; line-height: 1.15; color: var(--muted); }
+  .ver:hover { color: var(--accent); text-decoration: underline; }
+  .verpop { position: absolute; z-index: 40; max-width: min(320px, calc(100% - 32px)); padding: 8px 12px; border-radius: 9px; font-size: 13px;
+    background: var(--panel-2); border: 1px solid var(--line); box-shadow: 0 8px 24px rgba(0, 0, 0, .5); }
+  .verpop:empty { display: none; }
+  .verpop.err { border-color: var(--bad); }
   .live { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 700; color: var(--live);
     border: 1px solid rgba(255, 59, 78, .4); padding: 2px 7px; border-radius: 99px; letter-spacing: .6px; }
   .live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--live); animation: pulse 1.6s infinite; }
@@ -315,6 +323,7 @@
     .keys { display: none; }
     .osd-name { font-size: 16px; }
   }
+  @media (max-width: 360px) { .who .wname { max-width: 60px; } }  /* иначе не видно номер версии */
 </style>
 </head>
 <body>
@@ -342,7 +351,7 @@
 </svg>
 
 <header class="top">
-  <div class="brand"><img class="logo" src="/logo.png" alt="" width="36" height="36">Окно в мир <span class="live">ПРЯМОЙ ЭФИР</span></div>
+  <div class="brand"><img class="logo" src="/logo.png" alt="" width="36" height="36"><span class="bname">Окно в мир<button type="button" class="ver" id="ver" title="Проверить, нет ли новой версии">версия …</button></span> <span class="live">ПРЯМОЙ ЭФИР</span></div>
   <nav class="tabs" role="tablist" aria-label="Что показывать">
     <button role="tab" data-mode="all"><svg class="icon"><use href="#i-all"/></svg>Всё</button>
     <button role="tab" data-mode="tv"><svg class="icon"><use href="#i-tv"/></svg>ТВ</button>
@@ -361,6 +370,7 @@
   <a class="btn help" href="/help" target="_blank" rel="noopener" title="Помощь: как пользоваться программой">Справка</a>
   <button type="button" class="btn reg" id="regBtn" title="Создать аккаунт или войти: после этого появится дополнительный раздел">Регистрация / Вход</button>
   </div>
+  <div class="verpop" id="verMsg" role="status"></div>
   <div class="who" id="who" hidden title="Вы вошли. Вход запоминается на этом компьютере">
     <span class="dot" aria-hidden="true"></span><span class="wname" id="whoName"></span>
     <button type="button" id="logoutBtn" title="Выйти из аккаунта (18+ закроется, вход потребует пароль)">Выйти</button>
@@ -371,7 +381,7 @@
   <span id="updText"></span>
   <p class="news" id="updNews" hidden></p>
   <button type="button" class="btn go" id="updGo" title="Скачать новую версию, заменить файлы и перезапустить программу">Обновить</button>
-  <button type="button" class="btn later" id="updLater" title="Спросить снова при следующей новой версии">Позже</button>
+  <button type="button" class="btn later" id="updLater" title="Спросить снова при следующей новой версии. Передумаете раньше — нажмите на номер версии под названием">Позже</button>
 </div>
 
 <div class="layout">
@@ -1801,15 +1811,46 @@ async function swapCatalog() {
 }
 
 /* ---------------- самообновление ---------------- */
+const UPD_POLL = 2 * 60000;  // GitHub спрашивает сервер, страница узнаёт у него: это запрос внутри компьютера
+let updShown = "", updBusy = false, verBusy = false, verTimer = 0;
+const showVersion = v => { $("#ver").textContent = "версия " + (v && v !== "0" ? v : "неизвестна"); };
 async function checkUpdate(tries = 0) {
   try {
     const u = await (await fetch("/api/update")).json();
+    showVersion(u.current);
     if (u.available) return showUpdate(u);
-    if (u.checking && tries < 10) setTimeout(() => checkUpdate(tries + 1), 3000);  // GitHub ещё не ответил
+    if (u.checking) { if (tries < 10) setTimeout(() => checkUpdate(tries + 1), 3000); }  // GitHub ещё не ответил
+    else if (!updBusy) $("#upd").hidden = true;  // обновили из другой вкладки
   } catch {}
 }
-function showUpdate(u) {
-  if (store.get("okno.updSkip", "") === u.latest) return;
+function verMsg(text, sec = 0, err = false) {  // sec — через сколько секунд убрать, 0 — не убирать
+  const m = $("#verMsg"), b = $("#ver");
+  clearTimeout(verTimer);
+  m.textContent = text; m.classList.toggle("err", err);
+  const top = m.offsetParent?.getBoundingClientRect(), at = b.getBoundingClientRect();
+  if (top) { m.style.left = Math.max(16, at.left - top.left) + "px"; m.style.top = at.bottom - top.top + 6 + "px"; }
+  if (sec) verTimer = setTimeout(() => { m.textContent = ""; }, sec * 1000);
+}
+async function askUpdate() {
+  if (verBusy || updBusy) return;
+  verBusy = true;
+  verMsg("Проверяю…");
+  try {
+    const { ok, d } = await post("/api/update/check");
+    if (!ok) throw 0;
+    showVersion(d.current);
+    if (d.available) { verMsg(""); showUpdate(d, true); }
+    else if (d.error) verMsg("Не удалось проверить: " + d.error + ".", 10, true);
+    else { $("#upd").hidden = true; verMsg("У вас последняя версия", 5); }
+  } catch { verMsg("Не удалось проверить: программа не отвечает. Запустите её ярлыком «Окно в мир».", 10, true); }
+  verBusy = false;
+}
+$("#ver").onclick = e => { if (e.detail) e.currentTarget.blur(); askUpdate(); };  // после мыши пробел — снова пауза, а не проверка
+function showUpdate(u, asked = false) {  // asked — нажали на номер версии: показываем и отложенную кнопкой «Позже»
+  if (updBusy) return;
+  const key = u.latest + (u.failed ? "!" : "");
+  if (!asked && (store.get("okno.updSkip", "") === u.latest || (!$("#upd").hidden && updShown === key))) return;
+  updShown = key;
   // после отката кнопка остаётся: возможно, компьютер просто был занят и запуск не уложился в срок
   const bar = $("#upd"), txt = $("#updText"), news = $("#updNews"), go = $("#updGo"), later = $("#updLater");
   txt.innerHTML = `Доступна версия <b>${esc(u.latest)}</b> (у вас ${esc(u.current)}), обновить?`;
@@ -1820,7 +1861,7 @@ function showUpdate(u) {
   bar.hidden = false;
   later.onclick = () => { store.set("okno.updSkip", u.latest); bar.hidden = true; };
   go.onclick = async () => {
-    go.disabled = later.disabled = true;
+    go.disabled = later.disabled = updBusy = true;
     news.hidden = true;
     txt.innerHTML = `<span class="msg">Скачиваю версию ${esc(u.latest)} и заменяю файлы…</span>`;
     try {
@@ -1829,7 +1870,7 @@ function showUpdate(u) {
       if (!r.ok) throw new Error(d.error || r.status);
     } catch (e) {
       txt.innerHTML = `<span class="err">Не удалось обновить: ${esc(e.message)}</span>`;
-      go.disabled = later.disabled = false;
+      go.disabled = later.disabled = updBusy = false;
       return;
     }
     txt.innerHTML = `<span class="msg">Обновлено, перезапускаю программу…</span>`;
@@ -1844,7 +1885,8 @@ function showUpdate(u) {
 }
 
 /* ---------------- старт ---------------- */
-(function () { setTimeout(checkUpdate, 1500); })();
+checkUpdate();
+setInterval(checkUpdate, UPD_POLL);
 (async function init() {
   try {
     const me = await (await fetch("/api/me")).json();
