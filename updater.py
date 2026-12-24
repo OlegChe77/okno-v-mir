@@ -285,6 +285,7 @@ def rollback(root):
     _write_json(os.path.join(cache, "update_failed.json"),
                 {"version": str(plan.get("tag", "")).lstrip("v"), "restored": plan.get("from")})
     _remove(plan_f)
+    shutil.rmtree(backup, ignore_errors=True)
     with open(os.path.join(cache, "update_restart"), "w") as f:  # открытая страница обновится сама
         f.write(str(time.time()))
     return True
