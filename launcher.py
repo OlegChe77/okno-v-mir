@@ -48,6 +48,7 @@ class App:
         self.url = ports.url(got.port)
         self.srv = None
         self.error = None
+        self.updating = False
         self._opened = 0.0
 
     def open_browser(self) -> None:
@@ -89,6 +90,7 @@ class App:
         import tray
         import updater
         logging.info("перезапуск после обновления")
+        self.updating = True              # этот выход не подтверждает новую версию: её прежние файлы нужны для отката
         if not updater.spawn_relaunch(str(ROOT / "start.bat"), port=self.got.port):
             return
         tray.request_exit()               # значок уходит из трея, цикл main() завершается → os._exit(0)
@@ -98,7 +100,7 @@ class App:
     def quit(self, force: bool = False) -> bool:
         logging.info("выход")
         import updater
-        if self.srv and updater.pending():    # вышли сами сразу после обновления — это не сбой, откат не нужен
+        if self.srv and not self.updating and updater.pending():    # вышли сами сразу после обновления — это не сбой, откат не нужен
             updater.confirm()
         if self.srv:
             threading.Thread(target=self.srv.shutdown, daemon=True).start()

@@ -30,6 +30,30 @@ OLD = {"server.py": "old", "launcher.py": "old", "index.html": "old", "VERSION":
        "python/python.exe": "мой", "cache/users.json": "мой", "keys.json": "мой"}
 
 
+@unittest.skipUnless(sys.platform == "win32", "только Windows")
+class LauncherQuit(unittest.TestCase):
+    """Выход ради перезапуска после обновления не подтверждает новую версию, обычный выход — подтверждает."""
+    def app(self):
+        import launcher
+        a = launcher.App(mock.Mock(port=8765))
+        a.srv = mock.Mock()
+        return a
+
+    def test_restart_keeps_backup(self):
+        import tray
+        a = self.app()
+        with mock.patch.object(updater, "pending", return_value=True), mock.patch.object(updater, "confirm") as confirm, \
+                mock.patch.object(updater, "spawn_relaunch", return_value=True), mock.patch("os._exit"), mock.patch("time.sleep"), \
+                mock.patch.object(tray, "request_exit", side_effect=a.quit):
+            a.restart_after_update()
+        confirm.assert_not_called()
+
+    def test_plain_quit_confirms(self):
+        with mock.patch.object(updater, "pending", return_value=True), mock.patch.object(updater, "confirm") as confirm:
+            self.app().quit()
+        confirm.assert_called_once()
+
+
 class Update(unittest.TestCase):
     def setUp(self):
         self.root = os.path.join(tempfile.mkdtemp(dir=BASE), "Окно в мир")
