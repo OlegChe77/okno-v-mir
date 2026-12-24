@@ -1,11 +1,15 @@
 @echo off
 rem ASCII only: cmd breaks goto labels on UTF-8 text. Messages live in tools\say.ps1.
 rem Normal start: no console, splash screen, server in background, tray icon (launcher.py).
-rem Python order: 1) python\ next to the program, 2) installed in the system, 3) download the portable one.
+rem Python order: 1) python\ next to the program (ships inside the release ZIP),
+rem 2) if python\ is missing or broken: installed in the system, 3) download the portable one.
 cd /d "%~dp0"
 set "PYW=%~dp0python\pythonw.exe"
-if exist "%PYW%" goto run
+if not exist "%PYW%" goto system
+"%~dp0python\python.exe" -c "import ssl, ctypes" >nul 2>nul
+if not errorlevel 1 goto run
 
+:system
 python -c "import ssl, ctypes" >nul 2>nul
 if errorlevel 1 goto download
 where pythonw >nul 2>nul
