@@ -456,8 +456,41 @@ let adultOn = false, adultUser = "";
 const allowed = it => !it.ad || adultOn;
 // 18+ живут только во вкладке «18+», а там — только они
 const inMode = it => mode === "fav" ? true : (mode === "adult") === !!it.ad;
-// Избранное: список ссылок it.u (id в каталоге между запусками не постоянны), порядок — как добавляли
+// Избранное: список ссылок it.u (id в каталоге между запусками не постоянны), порядок — как добавляли.
+// favInfo: ссылка → {n, c, k, ad, a} (название, страна, вид, 18+, запасные ссылки): по ним звёздочка находит канал,
+// когда основная ссылка сменилась. Лежит отдельно: okno.favs понимают и прежние версии программы.
 const favs = new Set(store.get("okno.favs", []));
+let favInfo = store.get("okno.favInfo", {});
+const favCard = it => ({ n: it.n, c: it.c || "", k: it.k, ...(it.ad ? { ad: 1 } : {}), a: (it.alt || []).map(a => a.u) });
+function saveFavs() {
+  for (const u in favInfo) if (!favs.has(u)) delete favInfo[u];
+  store.set("okno.favs", [...favs]); store.set("okno.favInfo", favInfo);
+}
+const nameId = o => [o.k, o.c || "", o.ad ? 1 : 0, norm(o.n || "")].join("|");
+// Сверяет звёздочки с каталогом: сменилась основная ссылка — ищем по названию и стране, затем по запасным ссылкам.
+// Не нашли (канал пропал, вход в 18+ не выполнен) — звёздочка остаётся и ждёт возвращения канала.
+function resolveFavs() {
+  if (!favs.size) return;
+  const main = new Map(), alts = new Map(), names = new Map();
+  for (const it of ITEMS) {
+    if (!it.u) continue;
+    if (!main.has(it.u)) main.set(it.u, it);
+    for (const a of it.alt || []) if (!alts.has(a.u)) alts.set(a.u, it);
+    const k = nameId(it); names.set(k, names.has(k) ? null : it);  // null — тёзок несколько, название ничего не решает
+  }
+  const byUrl = u => main.get(u) || alts.get(u);
+  const next = new Map();
+  for (const u of favs) {
+    const f = favInfo[u], fits = it => it && (!f || (it.k === f.k && !it.ad === !f.ad)) ? it : null;
+    let it = main.get(u) || (f && f.n && names.get(nameId(f))) || fits(alts.get(u));
+    if (!it && f) for (const a of f.a || []) if ((it = fits(byUrl(a)))) break;
+    if (it) next.set(it.u, favCard(it)); else if (!next.has(u)) next.set(u, f);
+  }
+  const was = JSON.stringify([[...favs], favInfo]);
+  favs.clear(); favInfo = {};
+  for (const [u, f] of next) { favs.add(u); if (f) favInfo[u] = f; }
+  if (JSON.stringify([[...favs], favInfo]) !== was) saveFavs();
+}
 const isFav = it => !!it && favs.has(it.u);
 const listable = it => allowed(it) && inMode(it);
 
@@ -471,13 +504,12 @@ const dead = store.get("okno.dead", {});
 for (const u in dead) if (Date.now() - dead[u] > DAY) delete dead[u];
 
 /* ---- варианты канала: основная ссылка + запасные из других списков ---- */
-function vlist(it) {
-  if (!it._v) {
-    it._v = [it, ...(it.alt || []).map(a => ({ ...it, u: a.u, x: a.x, s: a.s, ua: a.ua, r: a.r, q: a.q || it.q, alt: null, _v: null }))];
-    it._v.forEach((v, i) => v.vi = i);
-  }
-  return it._v;
+// Вариант — отдельный объект со ссылкой _it на свой канал: при обновлении каталога (swapCatalog) каналы и варианты
+// остаются теми же объектами, меняются только их поля, поэтому идущее видео и начатый перебор ничего не замечают.
+function makeVars(it) {
+  return [it, ...(it.alt || [])].map((a, i) => ({ ...it, u: a.u, x: a.x, s: a.s, ua: a.ua, r: a.r, q: a.q || it.q, alt: null, _v: null, _it: it, vi: i }));
 }
+function vlist(it) { return it._v || (it._v = makeVars(it)); }
 // Отметка «не ответил» из localStorage (живёт сутки) не перебивает свежую проверку сервера: если сервер считает
 // вариант рабочим (pref), его пробуем, пока он не подвёл в этом сеансе. Иначе одна неудача (например, тайм-аут,
 // пока rostv.app выдавал сессию) на сутки прятала единственный рабочий вариант и канал сразу перелистывался.
@@ -487,12 +519,12 @@ const vDead = v => health.dv.has(v.id + ":" + v.vi) || (!!(dead[v.u] && Date.now
 const slowSrc = v => /^https:\/\/rostv\.app\//.test(v.u);
 // Пока программа открыта: на каком варианте у канала пошло видео (или какой выбран вручную) и чем кончались попытки.
 // В localStorage не пишем — после перезапуска перебор снова с первого.
-const sessV = {}, vStat = {};
+let sessV = {}, vStat = {};
 // first — с какого варианта начинать; force — запустить его, даже если он помечен как неработающий (ручной выбор)
 function pickVariant(it, tried, first = sessV[it.id] ?? health.pref[it.id] ?? 0, force = false) {
   const vs = vlist(it);
   const order = [first, ...vs.keys()].filter((i, k, a) => a.indexOf(i) === k && vs[i]);
-  for (const i of order) if (!tried.has(i) && ((force && i === first) || !vDead(vs[i]))) {
+  for (const i of order) if (!tried.has(vs[i].u) && ((force && i === first) || !vDead(vs[i]))) {
     if (health.ts.has(it.id + ":" + i)) vs[i].x = "ts";  // сырой MPEG-TS без плейлиста — играет mpegts.js
     return vs[i];
   }
@@ -500,10 +532,10 @@ function pickVariant(it, tried, first = sessV[it.id] ?? health.pref[it.id] ?? 0,
 }
 function isDead(it) { return !health.ok.has(it.id) && (health.bad.has(it.id) || vlist(it).every(vDead)); }
 function markDead(v) {
-  if (!ITEMS[v.id].sch) { dead[v.u] = Date.now(); store.set("okno.dead", dead); }  // sch: эфир по расписанию, на сутки не прячем
+  const it = v._it;
+  if (!it.sch) { dead[v.u] = Date.now(); store.set("okno.dead", dead); }  // sch: эфир по расписанию, на сутки не прячем
   vStat[v.id + ":" + v.vi] = "bad";
   if (sessV[v.id] === v.vi) delete sessV[v.id];  // запомненный перестал работать — дальше перебор с первого
-  const it = ITEMS[v.id];
   if (vlist(it).every(vDead)) health.ok.delete(it.id);
   paintRow(it);
   syncVMenu(v);
@@ -512,11 +544,11 @@ function markOk(v) {
   if (dead[v.u]) { delete dead[v.u]; store.set("okno.dead", dead); }
   health.dv.delete(v.id + ":" + v.vi);
   vStat[v.id + ":" + v.vi] = "ok"; sessV[v.id] = v.vi;
-  const it = ITEMS[v.id];
+  const it = v._it;
   health.ok.add(it.id); health.bad.delete(it.id); paintRow(it);
   syncVMenu(v);
 }
-function syncVMenu(v) { if (current && v.id === current.id && !$("#vmenu").hidden) renderVMenu(); }
+function syncVMenu(v) { if (current && v._it === current && !$("#vmenu").hidden) renderVMenu(); }
 // Состояние варианта для меню: «ok» — работает, «bad» — не ответил, "" — не проверен
 function vState(v) {
   const k = v.id + ":" + v.vi;
@@ -593,15 +625,25 @@ function buildFacets() {
   topicSel.value = selTopic;
 }
 
-function applyFilter() {
+function computeView() {
   const q = norm(qInput.value.trim()), kind = kindFor(mode), hide = onlyOk.checked, cat = effCat();
   view = ITEMS.filter(it => passBase(it, kind, cat) && (!selCountry || it.c === selCountry) && hasTopic(it, selTopic)
     && (mode === "fav" || !hide || !isDead(it)) && (!q || it._s.includes(q)));
   if (mode !== "fav") view.sort((a, b) => health.ok.has(b.id) - health.ok.has(a.id)
     || (selTopic === "know" ? (a.kr ?? 99) - (b.kr ?? 99) : 0));  // «Познавательное»: бренды серии сверху
+}
+function applyFilter() {
+  computeView();
   shown = PAGE;
   renderList();
   if (mode === "wall") buildWall();
+}
+
+// Обновить список само, без действий пользователя: место прокрутки, раскрытое «Показать ещё» и стену не трогаем
+function refreshList() {
+  const top = list.scrollTop;
+  computeView(); renderList();
+  list.scrollTop = top;
 }
 
 function rowHtml(it) {
@@ -652,8 +694,8 @@ list.addEventListener("click", e => {
 
 function toggleFav(it) {
   if (!it) return;
-  if (favs.has(it.u)) favs.delete(it.u); else favs.add(it.u);
-  store.set("okno.favs", [...favs]);
+  if (favs.has(it.u)) favs.delete(it.u); else { favs.add(it.u); favInfo[it.u] = favCard(it); }
+  saveFavs();
   syncFavBtn();
   if (mode === "fav") { applyFilter(); highlight(); return; }       // убрали — строка исчезает из списка
   const li = list.querySelector(`li[data-id="${it.id}"] .fv`);
@@ -683,7 +725,7 @@ function showOsd(it) {
   $("#osdKind").textContent = it.k === "tv" ? "Телеканал" : it.cat === "road" ? "Дорожная камера" : CAT_KIND[it.cat] || "Видовая камера";
   $("#osdName").textContent = it.n;
   $("#osdSub").textContent = subline(it);
-  const v = curV && curV.id === it.id ? curV : it, n = vlist(it).length;
+  const v = curV && curV._it === it ? curV : vlist(it)[0], n = vlist(it).length;
   $("#osdSrc").textContent = "Источник: " + ((v.s || []).join(", ") || "—") + (n > 1 ? " ·" : "");
   const vb = $("#osdVar");
   vb.hidden = n < 2;
@@ -836,7 +878,7 @@ function play(it, dir = 1, byUser = false, forceVi = null) {
     const v = pickVariant(it, tried, first, force);
     first = 0; force = false;
     if (!v) return giveUp();
-    tried.add(v.vi); curV = v;
+    tried.add(v.u); curV = v;
     showOsd(it);
     let started = false;
     const ok = () => { if (tok !== playToken) return; started = true; clearTimeout(watchdog); skipChain = 0; msg(""); markOk(v); setTimeout(() => { if (tok === playToken) warmItem(nextPlayable(dir)); }, 800); };
@@ -938,9 +980,9 @@ function addTile(it, queue, replace) {
   const label = document.createElement("span");
   label.textContent = `${it.n} · ${countryName(it)}`;
   const run = () => {
-    const v = pickVariant(it, tried);
+    const v = t.v = pickVariant(it, tried);
     if (!v) return replaceTile();
-    tried.add(v.vi);
+    tried.add(v.u);
     const el = document.createElement(v.x === "mjpeg" || v.x === "jpeg" ? "img" : "video");
     if (el.tagName === "VIDEO") { el.muted = true; el.playsInline = true; }
     div.replaceChildren(el, label);
@@ -1175,25 +1217,107 @@ document.addEventListener("keydown", e => {
 });
 
 /* ---------------- проверка ссылок ---------------- */
+// Опрос идёт всё время, пока страница открыта: каталог сервер пересобирает раз в сутки, ссылки проверяет раз в 12 часов.
+let catVer = "", healthSeen = "", pollT = 0;
+function healthUrl() {
+  // выбранная страна и избранное — чтобы сервер проверил их первыми
+  const fav = favs.size ? ITEMS.filter(isFav).slice(0, 300).map(it => it.id) : [];
+  return "/api/health?" + new URLSearchParams({ v: catVer, h: healthSeen, c: selCountry, f: fav.join(",") });
+}
+function applyHealth(h) {
+  for (const id of h.ok) { const it = ITEMS[id]; if (it && (!dead[it.u] || (it.alt || []).length)) { health.ok.add(id); health.bad.delete(id); } }
+  for (const id of h.bad) {
+    // отметка сервера свежее нашей; исключение — то, что сейчас на экране
+    if (healthSeen && ITEMS[id] !== current && !tiles.some(t => t.it === ITEMS[id])) health.ok.delete(id);
+    if (!health.ok.has(id)) health.bad.add(id);
+  }
+  health.pref = h.pref || {};
+  health.dv = new Set(h.dv || []);
+  health.ts = new Set(h.ts || []);
+}
+function pollLater(ms) { clearTimeout(pollT); pollT = setTimeout(pollHealth, ms); }
 async function pollHealth() {
   try {
-    const h = await (await fetch("/api/health")).json();
-    for (const id of h.ok) if (!dead[ITEMS[id]?.u] || (ITEMS[id].alt || []).length) health.ok.add(id);
-    for (const id of h.bad) if (!health.ok.has(id)) health.bad.add(id);
-    health.pref = h.pref || {};
-    health.dv = new Set(h.dv || []);
-    health.ts = new Set(h.ts || []);
+    const h = await (await fetch(healthUrl())).json();
+    if (h.stale) {
+      await swapCatalog();
+      return pollLater(1000);
+    }
+    if (h.same) return pollLater(60000);
+    applyHealth(h);
     const good = health.ok.size;
     if (h.running) {
       const pct = h.total ? Math.round(h.done / h.total * 100) : 0;
       $("#health").innerHTML = `Проверяю ссылки в фоне: <b>${h.done.toLocaleString("ru")}</b> из ${h.total.toLocaleString("ru")} · рабочих <b>${good.toLocaleString("ru")}</b><div class="bar"><i style="width:${pct}%"></i></div>`;
       list.querySelectorAll("li[data-id]").forEach(li => { li.querySelector(".dot").className = "dot " + dotClass(ITEMS[+li.dataset.id]); });
-      setTimeout(pollHealth, 6000);
+      pollLater(6000);
     } else {
+      healthSeen = h.h || "";
       $("#health").innerHTML = `Рабочих сейчас: <b>${good.toLocaleString("ru")}</b> из ${ITEMS.filter(allowed).length.toLocaleString("ru")} · проверка раз в 12 часов`;
-      if (mode !== "wall") applyFilter();
+      refreshList();
+      pollLater(60000);
     }
-  } catch { setTimeout(pollHealth, 10000); }
+  } catch { pollLater(10000); }
+}
+
+/* ---------------- обновление каталога на открытой странице ---------------- */
+const searchText = it => norm(`${it.n} ${countryName(it)} ${it.cn || ""} ${it.g || ""} ${ENV[it.g] || ""} ${it.lc || ""} ${it.a || ""} ${it.cat === "view" ? "вид" : it.cat === "road" ? "дорога" : it.cat === "animal" ? "животные зоопарк" : it.cat === "feeder" ? "кормушка гнездо птицы животные" : it.cat === "under" ? "подводный мир море океан риф аквариум" : it.cat === "volcano" ? "вулкан гейзер" : it.cat === "sky" ? "небо сияние звезды шторм" : it.cat === "space" ? "космос спутник земля солнце мкс" : it.cat === "explore" ? "животные ссылка сайт" : ""} ${(it.t || []).map(t => topicName(t) + " " + t).join(" ")}`);
+// Переносит новый каталог в прежние объекты каналов. Канал узнаём по основной ссылке, потом по названию и стране, потом
+// по любой общей ссылке. Объект канала сохраняется (его держат плеер, стена и список), меняются поля и id.
+let goneId = 0;
+function refill(o, f) { for (const k in o) if (!(k in f)) o[k] = undefined; return Object.assign(o, f); }
+function mergeCatalog(olds, fresh) {
+  const main = new Map(), names = new Map(), any = new Map(), pair = new Map(), used = new Set();
+  for (const it of olds) {
+    if (!it.u) continue;  // пустышка 18+
+    main.set(it.u, it);
+    const k = nameId(it); names.set(k, names.has(k) ? null : it);
+    for (const a of it.alt || []) any.set(a.u, it);
+  }
+  const match = find => { for (const f of fresh) { if (!f.u || pair.has(f)) continue; const o = find(f); if (o && !used.has(o) && !o.ad === !f.ad) { pair.set(f, o); used.add(o); } } };
+  match(f => main.get(f.u));
+  match(f => names.get(nameId(f)));
+  match(f => { for (const u of [f.u, ...(f.alt || []).map(a => a.u)]) { const o = main.get(u) || any.get(u); if (o && !used.has(o)) return o; } });
+  for (const o of olds) if (!used.has(o)) { o.id = --goneId; if (o._v) for (const v of o._v) v.id = o.id; }  // пропал из каталога: доигрывает, если включён
+  return fresh.map(f => {
+    const o = pair.get(f);
+    if (!o) return f;
+    const vars = o._v;
+    refill(o, f);
+    if (vars) {
+      const byU = new Map(vars.map(v => [v.u, v]));
+      o._v = makeVars(o).map(n => { const v = byU.get(n.u); if (!v) return n; byU.delete(n.u); return refill(v, n); });
+      // вариант, который сейчас на экране, из списков пропал — оставляем последним, пока он играет
+      for (const v of byU.values()) if (v === curV || tiles.some(t => t.v === v)) { Object.assign(v, { id: o.id, vi: o._v.length }); o._v.push(v); }
+    }
+    return o;
+  });
+}
+async function swapCatalog() {
+  const r = await fetch("/api/catalog");
+  const data = await r.json();
+  if (!r.ok || !data.items) throw new Error("каталог недоступен");
+  const h = await (await fetch("/api/health?v=" + data.ver)).json();
+  if (h.stale) return;  // успел смениться ещё раз — повторим
+  // дальше без ожиданий: плеер не должен застать половину старого и половину нового каталога
+  // запомненное «по номеру» перекладываем через объекты: номера сейчас сменятся
+  const sess = Object.entries(sessV).map(([id, vi]) => ITEMS[id] && vlist(ITEMS[id])[vi]).filter(Boolean);
+  const stat = Object.entries(vStat).map(([k, st]) => { const [id, vi] = k.split(":"); return [ITEMS[id] && vlist(ITEMS[id])[vi], st]; }).filter(x => x[0]);
+  ITEMS = mergeCatalog(ITEMS, data.items);
+  catVer = data.ver || ""; healthSeen = "";
+  const alive = v => v._it && v._it._v && v._it._v[v.vi] === v;
+  sessV = {}; vStat = {};
+  for (const v of sess) if (alive(v)) sessV[v.id] = v.vi;
+  for (const [v, st] of stat) if (alive(v)) vStat[v.id + ":" + v.vi] = st;
+  health.ok = new Set(); health.bad = new Set(); health.pref = {}; health.dv = new Set(); health.ts = new Set();
+  for (const it of ITEMS) it._s = searchText(it);
+  resolveFavs();
+  applyHealth(h);
+  if (current && curV) { health.ok.add(current.id); health.bad.delete(current.id); }
+  buildFacets();
+  refreshList();
+  syncFavBtn();
+  if (current && !$("#vmenu").hidden) renderVMenu();
 }
 
 /* ---------------- самообновление ---------------- */
@@ -1206,8 +1330,10 @@ async function checkUpdate(tries = 0) {
 }
 function showUpdate(u) {
   if (store.get("okno.updSkip", "") === u.latest) return;
+  // после отката кнопка остаётся: возможно, компьютер просто был занят и запуск не уложился в срок
   const bar = $("#upd"), txt = $("#updText"), news = $("#updNews"), go = $("#updGo"), later = $("#updLater");
   txt.innerHTML = `Доступна версия <b>${esc(u.latest)}</b> (у вас ${esc(u.current)}), обновить?`;
+  if (u.failed) txt.innerHTML = `Версия <b>${esc(u.latest)}</b> на этом компьютере не запустилась, возвращена ${esc(u.current)}. Попробовать ещё раз?`;
   const list = (u.news || []).map(esc).join(" · ");  // названия добавленного из «Что нового» релиза
   news.innerHTML = list ? `Что добавлено: ${list}` : "";
   news.hidden = !list;
@@ -1229,7 +1355,7 @@ function showUpdate(u) {
     txt.innerHTML = `<span class="msg">Обновлено, перезапускаю программу…</span>`;
     go.hidden = later.hidden = true;
     let down = false;  // ждём, пока старый сервер выключится и новый ответит
-    for (let i = 0; i < 90; i++) {
+    for (let i = 0; i < 180; i++) {  // с запасом на возврат прежней версии, если новая не запустится (2 минуты)
       await new Promise(res => setTimeout(res, 1000));
       try { await fetch("/api/me", { cache: "no-store" }); if (down) return location.reload(); } catch { down = true; }
     }
@@ -1269,12 +1395,13 @@ function showUpdate(u) {
     const r = await fetch("/api/catalog");
     const data = await r.json();
     if (!r.ok) throw new Error(data.error || r.status);
-    ITEMS = data.items;
+    ITEMS = data.items; catVer = data.ver || "";
   } catch (e) {
     $("#health").textContent = "Не удалось загрузить каталог: " + e.message + ". Проверьте интернет и перезапустите.";
     return;
   }
-  for (const it of ITEMS) it._s = norm(`${it.n} ${countryName(it)} ${it.cn || ""} ${it.g || ""} ${ENV[it.g] || ""} ${it.lc || ""} ${it.a || ""} ${it.cat === "view" ? "вид" : it.cat === "road" ? "дорога" : it.cat === "animal" ? "животные зоопарк" : it.cat === "feeder" ? "кормушка гнездо птицы животные" : it.cat === "under" ? "подводный мир море океан риф аквариум" : it.cat === "volcano" ? "вулкан гейзер" : it.cat === "sky" ? "небо сияние звезды шторм" : it.cat === "space" ? "космос спутник земля солнце мкс" : it.cat === "explore" ? "животные ссылка сайт" : ""} ${(it.t || []).map(t => topicName(t) + " " + t).join(" ")}`);
+  for (const it of ITEMS) it._s = searchText(it);
+  resolveFavs();
   document.querySelectorAll(".tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.mode === mode));
   buildFacets();
   applyFilter();

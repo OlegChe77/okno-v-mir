@@ -1,0 +1,5 @@
+# плееры отдаются байт в байт, переводы строк не трогать
+vendor/* -text
+# в архив релиза не входит
+tests export-ignore
+.gitattributes export-ignore

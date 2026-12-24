@@ -17,6 +17,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import ssl
 import sys
 import threading
@@ -64,13 +65,27 @@ _HOST_GATES, _GATES_LOCK = {}, threading.Lock()
 
 class HostGate:
     """Не больше 6 одновременных проверок на хост. Если хост ответил 429 (mcquack.net пускает ~1 запрос
-    в несколько секунд), проверки к нему идут по очереди с паузой `interval`."""
+    в несколько секунд), проверки к нему идут по одной с паузой `interval`."""
 
     def __init__(self):
-        self.sem = threading.BoundedSemaphore(6)
         self.lock = threading.Lock()
+        self.busy = 0
         self.next = 0.0
         self.interval = 0.0
+
+    def enter(self, calm=False):
+        """Занять место для проверки, если хост сейчас свободен (не ждём). calm — хост смотрят: по одной."""
+        with self.lock:
+            if self.busy >= (1 if calm or self.interval else 6) or time.time() < self.next:
+                return False
+            self.busy += 1
+            return True
+
+    def leave(self, calm=False):
+        with self.lock:
+            self.busy -= 1
+            if calm:
+                self.next = max(self.next, time.time() + 1.0)
 
     def wait(self):
         with self.lock:
@@ -162,50 +177,115 @@ def parse_cams(geo, code_to_name):
     return items
 
 
+class Snapshot:
+    """Готовый каталог целиком. Подменяется одним присваиванием: id канала — индекс в items именно этой
+    версии, поэтому страница и сервер сверяют `ver` (см. /api/health)."""
+
+    def __init__(self, items):
+        self.items = items
+        full = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+        self.ver = hashlib.sha1(full.encode("utf-8")).hexdigest()[:12]
+        # публичная версия: каналы 18+ заменены пустышками (индекс в списке = id, сдвигать нельзя)
+        pub = json.dumps([{"id": it["id"], "k": "tv", "ad": 1, "n": "", "u": "", "x": "hls", "c": "", "t": [], "s": []}
+                          if it.get("ad") else it for it in items], ensure_ascii=False, separators=(",", ":"))
+        self.body_gz, self.body_gz_pub = self._pack(full), self._pack(pub)
+
+    def _pack(self, items_json):
+        body = '{"items":%s,"built":%d,"ver":"%s"}' % (items_json, time.time(), self.ver)
+        return gzip.compress(body.encode("utf-8"), 6)
+
+
 class Catalog:
+    SHRINK = 0.7  # при повторной сборке каналов или камер стало меньше этой доли — считаем сбоем источников
+
     def __init__(self):
         self.ready = threading.Event()
-        self.items = []
-        self.body_gz = b""
-        self.body_gz_pub = b""
+        self.snap = None
         self.error = None
 
+    @property
+    def items(self):
+        return self.snap.items if self.snap else []
+
+    def collect(self):
+        countries = json.loads(cached("countries.json", COUNTRIES_URL))
+        name_to_code = {c["name"]: c["code"] for c in countries}
+        code_to_name = {c["code"]: c["name"] for c in countries}
+        tv = sources.load_tv(cached, name_to_code, code_to_name, log)
+        cams = parse_cams(json.loads(cached("cams.geojson", CAMS_URL)),
+                          code_to_name)
+        views = viewcams.build(name_to_code, code_to_name, log)
+        extra = sources.load_extra_cams(name_to_code, code_to_name)
+        extra += sources.load_m3u_cams(cached, name_to_code, code_to_name, log)
+        raw_n = len(tv) + len(cams) + len(views) + len(extra)
+        return sources.merge(tv + cams + extra + views), raw_n
+
     def build(self):
+        """Собирает каталог (первый раз или заново). При любом сбое остаётся прежний. True — версия сменилась."""
         try:
-            countries = json.loads(cached("countries.json", COUNTRIES_URL))
-            name_to_code = {c["name"]: c["code"] for c in countries}
-            code_to_name = {c["code"]: c["name"] for c in countries}
-            tv = sources.load_tv(cached, name_to_code, code_to_name, log)
-            cams = parse_cams(json.loads(cached("cams.geojson", CAMS_URL)),
-                              code_to_name)
-            views = viewcams.build(name_to_code, code_to_name, log)
-            extra = sources.load_extra_cams(name_to_code, code_to_name)
-            extra += sources.load_m3u_cams(cached, name_to_code, code_to_name, log)
-            raw_n = len(tv) + len(cams) + len(views) + len(extra)
-            items = sources.merge(tv + cams + extra + views)
-            self.items = items
-            # ссылки каналов 18+ (основные и запасные): /p и /warm отдают их только после входа
-            ADULT_URLS.clear()
-            for it in items:
-                if it.get("ad"):
-                    ADULT_URLS.update(v["u"] for v in variants(it) if v.get("u"))
-            body = json.dumps({"items": items, "built": int(time.time())},
-                              ensure_ascii=False, separators=(",", ":"))
-            self.body_gz = gzip.compress(body.encode("utf-8"), 6)
-            # публичная версия: каналы 18+ заменены пустышками (индекс в списке = id, сдвигать нельзя)
-            pub = [{"id": it["id"], "k": "tv", "ad": 1, "n": "", "u": "", "x": "hls", "c": "", "t": [], "s": []}
-                   if it.get("ad") else it for it in items]
-            self.body_gz_pub = gzip.compress(json.dumps({"items": pub, "built": int(time.time())},
-                                                        ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 6)
+            items, raw_n = self.collect()
+            old = self.snap
+            if old:
+                for k, title in (("tv", "каналов"), ("cam", "камер")):
+                    was, now = (sum(1 for it in lst if it["k"] == k) for lst in (old.items, items))
+                    if now < was * self.SHRINK:
+                        log(f"каталог не обновлён: {title} стало {now} вместо {was} — похоже на сбой источников")
+                        return False
+                items = keep_adult(old.items, items)
+            snap = Snapshot(items)
+            if old and snap.ver == old.ver:
+                log("каталог проверен: изменений нет")
+                return False
+            self.publish(snap)
             n_tv = sum(1 for it in items if it["k"] == "tv")
             n_alt = sum(len(it.get("alt", ())) for it in items)
             log(f"каталог: {n_tv} каналов и {len(items) - n_tv} камер "
                 f"(из {raw_n} записей после слияния дублей), запасных ссылок {n_alt}")
+            return True
         except Exception as e:
-            self.error = str(e)
-            log("не удалось собрать каталог:", e)
+            if self.snap:
+                log("каталог не обновлён, остаётся прежний:", e)
+            else:
+                self.error = str(e)
+                log("не удалось собрать каталог:", e)
+            return False
         finally:
             self.ready.set()
+
+    def publish(self, snap):
+        """Сначала закрываем новые ссылки 18+, потом показываем каталог: открытыми они не бывают ни на миг.
+        Прежние ссылки 18+ остаются закрытыми (их помнят открытые страницы), кроме ставших обычными."""
+        global ADULT_URLS
+        adult, plain = split_urls(snap.items)
+        before = ADULT_URLS
+        ADULT_URLS = before | adult
+        self.snap, self.error = snap, None
+        ADULT_URLS = (before - plain) | adult
+
+
+def split_urls(items):
+    """(ссылки каналов 18+, ссылки обычных каналов) — основные и запасные."""
+    adult, plain = set(), set()
+    for it in items:
+        (adult if it.get("ad") else plain).update(v["u"] for v in variants(it) if v.get("u"))
+    return adult, plain
+
+
+def keep_adult(old_items, items):
+    """Если при пересборке канал потерял пометку 18+ (например, не загрузился список с темами), до перезапуска
+    он остаётся закрытым; запасная ссылка 18+ у обычного канала отбрасывается, сам канал не страдает."""
+    adult, plain = split_urls(old_items)
+    hidden = adult - plain
+    for it in items:
+        if it.get("ad"):
+            continue
+        if it["u"] in hidden:
+            it["ad"], it["t"] = 1, ["adult"]
+        elif any(a["u"] in hidden for a in it.get("alt", ())):
+            it["alt"] = [a for a in it["alt"] if a["u"] not in hidden]
+            if not it["alt"]:
+                del it["alt"]
+    return items
 
 
 CATALOG = Catalog()
@@ -385,7 +465,7 @@ def image_is_fresh(resp, head):
     return True
 
 
-ADULT_URLS = set()  # ссылки каналов 18+ (заполняет Catalog.build)
+ADULT_URLS = frozenset()  # ссылки каналов 18+: /p и /warm отдают их только после входа (заполняет Catalog.publish)
 
 
 def variants(it):
@@ -449,16 +529,133 @@ def ts_playable(resp, head):
     return video == {0x1B} and audio_ok and (len(buf) - len(head)) / elapsed >= 50_000
 
 
+class Viewers:
+    """Что сейчас смотрят: время последнего обращения плеера к каждому хосту (через /p).
+    Фоновая проверка по нему уступает дорогу просмотру."""
+    ACTIVE, HOST = 15, 30  # секунд
+
+    def __init__(self):
+        self.last, self.hosts = 0.0, {}
+
+    def touch(self, url):
+        now = time.time()
+        self.last = now
+        self.hosts[urllib.parse.urlsplit(url).netloc] = now
+        if len(self.hosts) > 500:
+            self.hosts = {h: t for h, t in list(self.hosts.items()) if now - t < self.HOST}
+
+    def active(self):
+        return time.time() - self.last < self.ACTIVE
+
+    def watching(self, host):
+        return time.time() - self.hosts.get(host, 0) < self.HOST
+
+
+VIEWERS = Viewers()
+
+
+class CheckQueue:
+    """Очередь проверки: избранное → выбранная страна → видовые камеры → остальное, внутри группы хосты по кругу.
+    Занятый хост не держит потоки: берём ссылку следующего. Хост, который сейчас смотрят, откладываем в самый
+    конец: там уже проверявшиеся ссылки пропускаем (проверим через час), а новые — по одной в секунду."""
+
+    def __init__(self, entries, focus):
+        self.lock = threading.Lock()
+        self.focus = focus
+        self.skipped = 0
+        self._fill(entries)
+
+    def _fill(self, entries):
+        fav, country = self.focus
+        self.buckets = [collections.OrderedDict() for _ in range(4)]
+        self.left = 0
+        for e in entries:
+            it, v, _ = e
+            urls = {x["u"] for x in variants(it)} if fav else ()
+            rank = 0 if fav and not fav.isdisjoint(urls) else 1 if country and it.get("c") == country \
+                else 2 if it.get("cat") == "view" else 3
+            self.buckets[rank].setdefault(urllib.parse.urlsplit(v["u"]).netloc, collections.deque()).append(e)
+            self.left += 1
+
+    def refocus(self, focus):
+        with self.lock:
+            if focus != self.focus:
+                self.focus = focus
+                self._fill([e for b in self.buckets for d in b.values() for e in d])
+
+    def pop(self):
+        """(ссылка, ворота, спокойно ли) | "wait" — все хосты заняты | None — очередь пуста."""
+        with self.lock:
+            held = []
+            for b in self.buckets:
+                for host in list(b):
+                    if VIEWERS.watching(host):
+                        held.append((b, host))
+                        continue
+                    gate = host_gate(b[host][0][1]["u"])
+                    if gate.enter():
+                        return self._take(b, host), gate, False
+            if not self.left:
+                return None
+            if len(held) < sum(map(len, self.buckets)):
+                return "wait"
+            # остались только хосты, которые смотрят
+            for b, host in held:
+                new = collections.deque(e for e in b[host] if not e[2])
+                self.skipped += len(b[host]) - len(new)
+                self.left -= len(b[host]) - len(new)
+                if new:
+                    b[host] = new
+                else:
+                    del b[host]
+            for b in self.buckets:
+                for host in list(b):
+                    gate = host_gate(b[host][0][1]["u"])
+                    if gate.enter(calm=True):
+                        return self._take(b, host), gate, True
+            return "wait" if self.left else None
+
+    def _take(self, bucket, host):
+        d = bucket[host]
+        e = d.popleft()
+        if d:
+            bucket.move_to_end(host)
+        else:
+            del bucket[host]
+        self.left -= 1
+        return e[1]
+
+
+NET_CHECK = (("raw.githubusercontent.com", 443), ("cdn.jsdelivr.net", 443), ("ya.ru", 443), ("1.1.1.1", 443))
+
+
+def online():
+    """Есть ли интернет вообще (хоть один из известных адресов принимает соединение)."""
+    for addr in NET_CHECK:
+        try:
+            socket.create_connection(addr, timeout=4).close()
+            return True
+        except OSError:
+            continue
+    return False
+
+
 class Health:
-    """Фоновая проверка: отвечает ли поток. Результат хранится сутки в кэше."""
+    """Фоновая проверка: отвечает ли поток. Результат хранится в кэше, старше 12 часов — проверяется заново."""
+    WORKERS, CALM_WORKERS = 48, 24  # второе — пока что-то смотрят
+    STREAK = 150  # столько отказов подряд — повод убедиться, что пропал не интернет
 
     def __init__(self):
         self.path = os.path.join(CACHE, "health.json")
         self.lock = threading.Lock()
-        self.state = {}  # url -> [ok(0/1), ts]
+        self.state = {}  # url -> [ok(0/1), ts, kind]
         self.done = 0
         self.total = 0
         self.running = False
+        self.stamp = int(time.time() * 1000)  # меняется с каждой законченной проверкой: странице пора обновить отметки
+        self.focus = (frozenset(), "")  # (ссылки избранного, код страны) — их проверяем первыми
+        self.queue = None
+        self.fails, self.offline = [], False
         try:
             with open(self.path, encoding="utf-8") as f:
                 self.state = json.load(f)
@@ -475,7 +672,40 @@ class Health:
 
     def mark(self, url, ok, kind=""):
         with self.lock:
+            prev = self.state.get(url)
             self.state[url] = [1 if ok else 0, int(time.time()), kind]
+            if ok:
+                self.fails.clear()
+            else:
+                self.fails.append((url, prev))
+
+    def set_focus(self, fav_urls, country):
+        focus = (frozenset(fav_urls), country)
+        if focus != self.focus:
+            self.focus = focus
+            q = self.queue
+            if q:
+                q.refocus(focus)
+
+    def check_net(self, least):
+        """Длинная череда отказов: если это пропал интернет, возвращаем прежние отметки и прекращаем проверку,
+        иначе один обрыв связи пометил бы «не отвечает» весь каталог."""
+        with self.lock:
+            if len(self.fails) < least or self.offline:
+                return
+            batch, self.fails = self.fails, []
+        if online():
+            return
+        self.offline = True
+        self._undo(batch)
+
+    def _undo(self, batch):
+        with self.lock:
+            for url, prev in reversed(batch):
+                if prev is None:
+                    self.state.pop(url, None)
+                else:
+                    self.state[url] = prev
 
     def probe(self, it):
         headers = {"User-Agent": clean_ua(it.get("ua"))}
@@ -485,15 +715,14 @@ class Health:
         # Источники с лимитом запросов (mcquack.net → 429) проверяем по очереди и повторяем отказ:
         # иначе живые ссылки помечаются мёртвыми.
         gate = host_gate(it["u"])
-        with gate.sem:
-            for attempt in range(4):
-                gate.wait()
-                ok, kind, retry = self._probe_once(it, headers)
-                if ok or not retry:
-                    break
-                if retry == 429:
-                    gate.interval = 2.0
-                time.sleep(1.0)
+        for attempt in range(4):
+            gate.wait()
+            ok, kind, retry = self._probe_once(it, headers)
+            if ok or not retry:
+                break
+            if retry == 429:
+                gate.interval = 2.0
+            time.sleep(1.0)
         self.mark(it["u"], ok, kind)
         with self.lock:
             self.done += 1
@@ -537,7 +766,8 @@ class Health:
             return False, "", 1 if ck else False
         return ok, kind, False
 
-    def run(self, items):
+    def due(self, items):
+        """Что пора проверить: [(канал, вариант, проверялся ли раньше)]."""
         now = time.time()
         todo, seen = [], set()
         for it in items:
@@ -552,19 +782,67 @@ class Health:
                 legacy = v["x"] == "hls" and not M3U8_RE.search(v["u"]) and (
                     (len(st) < 3 and not st[0]) or (len(st) > 2 and st[2] == "ts"))
                 if now - st[1] > RECHECK_AFTER or legacy:
-                    todo.append((it.get("cat") != "view", v))  # видовые камеры первыми
-        todo.sort(key=lambda t: t[0])
-        todo = [v for _, v in todo]
-        self.total, self.done, self.running = len(todo), 0, bool(todo)
+                    todo.append((it, v, st[1] > 0))
+        return todo
+
+    def run(self, items):
+        """Один проход по всему, что пора проверить. False — нет интернета (отметки не тронуты)."""
+        todo = self.due(items)
         if not todo:
-            return
-        log(f"проверяю {len(todo)} ссылок в фоне…")
-        with ThreadPoolExecutor(max_workers=48) as pool:
-            list(pool.map(self.probe, todo))
-        self.save()
-        self.running = False
+            return True
+        if not online():
+            return False
+        self.fails, self.offline = [], False
+        self.total, self.done = len(todo), 0
+        q = self.queue = CheckQueue(todo, self.focus)
+        self.running = True
+        try:
+            log(f"проверяю {len(todo)} ссылок в фоне…")
+            with ThreadPoolExecutor(max_workers=self.WORKERS) as pool:
+                list(pool.map(self._worker, [q] * self.WORKERS, range(self.WORKERS)))
+            self.check_net(20)
+            if self.offline:
+                self._undo(self.fails)  # что успели отметить потоки, пока остальные останавливались
+            else:
+                self._prune(items)
+            self.save()
+        finally:
+            self.queue = None
+            self.stamp = int(time.time() * 1000)
+            self.running = False
+        if self.offline:
+            log("проверка прервана: нет интернета")
+            return False
         good = sum(1 for it in items if any(self.state.get(v["u"], [0])[0] for v in variants(it)))
-        log(f"проверка закончена: живых {good} из {len(items)}")
+        log(f"проверка закончена: живых {good} из {len(items)}"
+            + (f", отложено (сейчас смотрят этот источник): {q.skipped}" if q.skipped else ""))
+        return True
+
+    def _worker(self, q, n):
+        while not self.offline:
+            if n >= self.CALM_WORKERS and VIEWERS.active() and q.left:
+                time.sleep(1.0)
+                continue
+            got = q.pop()
+            if got is None:
+                return
+            if got == "wait":
+                time.sleep(0.3)
+                continue
+            v, gate, calm = got
+            try:
+                self.probe(v)
+            except Exception as e:  # одна ссылка не должна остановить проверку
+                log("проверка ссылки:", e)
+            finally:
+                gate.leave(calm)
+            self.check_net(self.STREAK)
+
+    def _prune(self, items):
+        """Ссылки с временными ключами меняются каждый день: забытые каталогом неделю назад не храним."""
+        keep, old = {v["u"] for it in items for v in variants(it)}, time.time() - 7 * DAY
+        with self.lock:
+            self.state = {u: st for u, st in self.state.items() if u in keep or st[1] > old}
 
     def summary(self, items, adult=False):
         """ok — есть рабочая ссылка; bad — проверены все, ни одна не ответила;
@@ -593,11 +871,53 @@ class Health:
 HEALTH = Health()
 
 
+REBUILD_AFTER = DAY + 600  # каталог — раз в сутки (с запасом, чтобы устарели все списки, а не часть)
+RETRY_AFTER = 3600     # списки не скачались (нет сети) — повтор не чаще раза в час
+HEALTH_TICK = 3600     # раз в час смотрим, каким ссылкам исполнилось 12 часов
+MAIN_LIST = "tv.m3u"   # по времени этого файла судим, давно ли скачаны списки
+
+
+def catalog_due(last_try, now=None):
+    now = now or time.time()
+    if not CATALOG.items:
+        return now - last_try >= 60
+    try:
+        lists = os.path.getmtime(os.path.join(CACHE, MAIN_LIST))
+    except OSError:
+        lists = last_try
+    return now - min(lists, last_try) >= REBUILD_AFTER and now - last_try >= RETRY_AFTER
+
+
 def startup():
+    """Фоновая работа, пока программа открыта: каталог, проверка ссылок и их повторы. Не возвращается."""
     updater.start_background()  # сверка версии с GitHub — в фоне
-    CATALOG.build()
-    if CATALOG.items:
-        HEALTH.run(CATALOG.items)
+    threading.Thread(target=confirm_started, daemon=True).start()
+    built, checked = 0.0, 0.0
+    while True:
+        try:
+            if not built or catalog_due(built):
+                CATALOG.build()
+                built, checked = time.time(), 0.0  # новые ссылки проверяем сразу
+            if CATALOG.items and time.time() - checked >= HEALTH_TICK and HEALTH.run(CATALOG.items):
+                checked = time.time()
+        except Exception as e:
+            log("фоновая работа:", e)
+        time.sleep(30)
+
+
+def confirm_started():
+    """После самообновления: сервер ответил и программа прожила несколько секунд — прежнюю версию можно не хранить."""
+    if not updater.pending():
+        return
+    good = 0
+    while good < 2:
+        time.sleep(4)
+        try:
+            with urllib.request.urlopen(f"http://{HOST}:{PORT}/api/me", timeout=5) as r:
+                good = good + 1 if r.status == 200 else 0
+        except Exception:
+            good = 0
+    updater.confirm()
 
 
 # ----------------------------------------------------------------- прокси
@@ -1058,7 +1378,34 @@ def rewrite_playlist(text, base, ua, ref, adult=False):
     return "\n".join(out) + "\n"
 
 
+# Что источник прислал как видео, звук или картинку — отдаём с его типом, остальное (text/html, xml, text/plain,
+# пустой или странный тип) — как безымянные данные: плеер смотрит на содержимое, а браузер такое не исполнит.
+MEDIA_CTYPE_RE = re.compile(r"^\s*(?:(?:video|audio|image)/[\w.+-]+|multipart/x-mixed-replace|application/"
+                            r"(?:vnd\.apple\.mpegurl|x-mpegurl|mp4|octet-stream))\s*(?:;[^\r\n]*)?$", re.I)
+# SVG нужен логотипам как image/svg+xml; открытый отдельной страницей он (и что угодно из /p) остаётся без скриптов
+PROXY_HEADERS = {"Content-Security-Policy": "sandbox"}
+
+
+def safe_ctype(ctype):
+    return ctype if MEDIA_CTYPE_RE.match(ctype or "") else "application/octet-stream"
+
+
 # ---------------------------------------------------------------- сервер
+
+VENDOR = os.path.join(ROOT, "vendor")  # плееры лежат в поставке; скачивание — запасной путь
+PLAYERS = {"/hls.min.js": ("hls.min.js", HLS_JS_URL), "/mpegts.min.js": ("mpegts.js", MPEGTS_JS_URL)}
+
+
+def player_js(name, url):
+    try:
+        with open(os.path.join(VENDOR, name), "rb") as f:
+            data = f.read()
+        if data:
+            return data
+    except OSError:
+        pass
+    return cached(name, url, max_age=3650 * DAY)
+
 
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -1106,6 +1453,22 @@ class Handler(BaseHTTPRequestHandler):
     def session_user(self):
         return ACCOUNTS.user(self.token())
 
+    def host_ok(self):
+        """Обратились по адресу программы, а не по чужому имени, которое указывает на 127.0.0.1 (DNS rebinding)."""
+        try:
+            return urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname in ("127.0.0.1", "localhost")
+        except ValueError:
+            return False
+
+    def foreign_site(self):
+        """Запрос послала чужая страница. Своя — тот же адрес и порт; набранный вручную адрес тоже разрешён."""
+        if self.headers.get("Sec-Fetch-Site", "same-origin").strip().lower() not in ("same-origin", "none"):
+            return True
+        src = self.headers.get("Origin")
+        if src is None and "Sec-Fetch-Site" not in self.headers:  # старый браузер
+            src = self.headers.get("Referer")
+        return bool(src) and urllib.parse.urlsplit(src).netloc.lower() != self.headers.get("Host", "").strip().lower()
+
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         try:
@@ -1150,8 +1513,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
-        path, q = parsed.path, dict(urllib.parse.parse_qsl(parsed.query))
+        path, q = parsed.path, dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
         try:
+            if not self.host_ok() or (path in ("/p", "/warm") and self.foreign_site()):
+                return self.send_bytes(403, b"forbidden", "text/plain")
             if path in STATIC:
                 name, ctype = STATIC[path]
                 with open(os.path.join(ROOT, name), "rb") as f:
@@ -1159,18 +1524,18 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/help", "/help.html"):
                 with open(os.path.join(ROOT, "help.html"), "rb") as f:
                     return self.send_bytes(200, f.read(), "text/html; charset=utf-8")
-            if path in ("/hls.min.js", "/mpegts.min.js"):
-                name, src = ("hls.min.js", HLS_JS_URL) if path == "/hls.min.js" else ("mpegts.js", MPEGTS_JS_URL)
+            if path in PLAYERS:
                 try:
-                    data = cached(name, src, max_age=3650 * DAY)
-                except Exception:  # первый запуск без сети: ответить, а не рвать соединение
+                    data = player_js(*PLAYERS[path])
+                except Exception:  # файла нет ни в поставке, ни в кэше, и нет сети: ответить, а не рвать соединение
                     return self.send_bytes(503, b"// no network", "application/javascript")
                 return self.send_bytes(200, data, "application/javascript")
             if path == "/api/catalog":
                 CATALOG.ready.wait(180)
-                if not CATALOG.items:
+                snap = CATALOG.snap
+                if not snap or not snap.items:
                     return self.send_json({"error": CATALOG.error or "каталог ещё собирается"}, 503)
-                body = CATALOG.body_gz if self.session_user() else CATALOG.body_gz_pub
+                body = snap.body_gz if self.session_user() else snap.body_gz_pub
                 if "gzip" in self.headers.get("Accept-Encoding", ""):
                     return self.send_bytes(200, body, "application/json; charset=utf-8",
                                            {"Content-Encoding": "gzip"})
@@ -1185,7 +1550,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/update":
                 return self.send_json(updater.status())
             if path == "/api/health":
-                return self.send_json(HEALTH.summary(CATALOG.items, bool(self.session_user())))
+                return self.health(q)
             if path in ("/p", "/warm"):
                 # ссылки каналов 18+ (и всё, что от них отдано с a=1) — только после входа
                 adult = q.get("u") in ADULT_URLS or q.get("a") == "1"
@@ -1201,6 +1566,24 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
+    def health(self, q):
+        """v — версия каталога на странице: id в ответе верны только для неё, у устаревшей страницы — {"stale"}.
+        h — метка последней проверки, которую страница уже видела; c и f — страна и id избранного (их проверяем первыми)."""
+        snap = CATALOG.snap
+        items, ver = (snap.items, snap.ver) if snap else ([], "")
+        v = q.get("v")
+        if v and v != ver:
+            return self.send_json({"stale": True, "v": ver})
+        if v and "f" in q and not self.foreign_site():
+            fav = [int(x) for x in q.get("f", "").split(",")[:500] if x.isdigit()]
+            HEALTH.set_focus([items[i]["u"] for i in fav if i < len(items)], q.get("c", "")[:8])
+        stamp, running = HEALTH.stamp, HEALTH.running
+        if v and not running and q.get("h") == str(stamp):
+            return self.send_json({"same": True, "v": ver, "h": stamp, "running": False})
+        out = HEALTH.summary(items, bool(self.session_user()))
+        out.update(v=ver, h=stamp)
+        return self.send_json(out)
+
     def proxy(self, q, adult=False):
         url, ua, ref = q.get("u", ""), q.get("ua"), q.get("r")
         try:
@@ -1209,13 +1592,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_bytes(502, b"cannot resolve", "text/plain")
         if not url.startswith(("http://", "https://")):
             return self.send_bytes(400, b"bad url", "text/plain")
+        VIEWERS.touch(q["u"])
+        VIEWERS.touch(url)
         rng = self.headers.get("Range")
         key = (url, ua or "", ref or "")
         if not rng:  # предзагруженный ответ (см. warm) — отдаём без обращения к источнику
             hit = WARM.pop(key)
             # плейлист из «чужой» нумерации (см. LiveSeq) не отдаём, а идём к источнику — ниже с повтором
             if hit and ("mpegurl" not in hit[0] or LIVE.check(key, hit[1].decode("utf-8", "replace"), hit[1])[0]):
-                return self.send_bytes(200, hit[1], hit[0])
+                return self.send_bytes(200, hit[1], safe_ctype(hit[0]), PROXY_HEADERS)
         headers = {"User-Agent": clean_ua(ua), "Accept": "*/*", "Accept-Encoding": "identity"}
         if ref:
             headers["Referer"] = ref
@@ -1260,10 +1645,12 @@ class Handler(BaseHTTPRequestHandler):
                     text, final = again
                     body = rewrite_playlist(text, final, ua, ref, adult).encode("utf-8")
                     good, old = LIVE.check(key, text, body, final)
-                return self.send_bytes(200, body if good else old, "application/vnd.apple.mpegurl")
+                return self.send_bytes(200, body if good else old, "application/vnd.apple.mpegurl", PROXY_HEADERS)
 
             self.send_response(resp.status)
-            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Type", safe_ctype(ctype))
+            for k, v in PROXY_HEADERS.items():
+                self.send_header(k, v)
             for h in ("Content-Length", "Content-Range", "Accept-Ranges"):
                 if resp.headers.get(h):
                     self.send_header(h, resp.headers[h])
