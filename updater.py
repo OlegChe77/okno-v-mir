@@ -4,6 +4,7 @@
 Адрес ZIP строится по номеру тега (v1.2 → releases/download/v1.2/okno-v-mir.zip), а не берётся из ответа API:
 так скачать можно только файл релиза нашего репозитория.
 """
+import hashlib
 import io
 import json
 import os
@@ -30,6 +31,13 @@ MAX_ZIP = 100 * 1024 * 1024
 MAX_UNPACKED = 300 * 1024 * 1024
 RESTART_FLAG = os.path.join(CACHE, "update_restart")  # «после обновления не открывать новую вкладку»
 RECHECK = 12 * 3600
+# Откат: до первого удачного запуска новой версии прежние файлы лежат в BACKUP, а PENDING описывает замену
+# {"tag","from","replaced":[…],"added":[…]}. Помощник перезапуска ждёт, пока новая версия уберёт PENDING (confirm);
+# не дождался START_WAIT секунд — возвращает прежние файлы (rollback) и запускает программу снова.
+BACKUP = os.path.join(CACHE, "update_old")
+PENDING = os.path.join(CACHE, "update_pending.json")
+FAILED = os.path.join(CACHE, "update_failed.json")  # какая версия здесь не запустилась (для плашки)
+START_WAIT = 120
 
 _ctx = ssl.create_default_context()
 _lock = threading.Lock()
@@ -81,6 +89,18 @@ def _news(body):
     return out[:8]
 
 
+def _digest(rel):
+    """SHA-256 файла okno-v-mir.zip из ответа GitHub (поле digest у файла релиза) или None, если его нет."""
+    try:
+        for a in rel.get("assets") or []:
+            if a.get("name") == ZIP_URL.rsplit("/", 1)[1]:
+                m = re.fullmatch(r"sha256:([0-9a-f]{64})", str(a.get("digest") or "").strip().lower())
+                return m.group(1) if m else None
+    except AttributeError:
+        pass
+    return None
+
+
 def check():
     """Спрашивает GitHub про последний релиз. Результат — в состоянии (см. status)."""
     with _lock:
@@ -93,7 +113,7 @@ def check():
         tag = str(rel.get("tag_name", ""))
         if not _ver(tag):
             raise ValueError("непонятный номер версии: " + tag[:40])
-        _state.update(latest=tag.lstrip("v"), tag=tag, error=None, news=_news(rel.get("body")))
+        _state.update(latest=tag.lstrip("v"), tag=tag, error=None, news=_news(rel.get("body")), sha256=_digest(rel))
         _log("текущая", current(), "последняя", tag)
     except Exception as e:  # нет сети, лимит GitHub и т. п. — не страшно, проверим позже
         _state["error"] = str(e)[:200]
@@ -107,6 +127,7 @@ def status():
     avail = bool(latest and (_ver(latest) or ()) > (_ver(cur) or ()))
     return {"current": cur, "latest": latest if avail else None, "available": avail,
             "news": (_state.get("news") or []) if avail else [],
+            "failed": avail and _read_json(FAILED).get("version") == latest,
             "checking": _state["checking"], "applying": _state["applying"]}
 
 
@@ -121,7 +142,29 @@ def start_background():
 
 # ---------------------------------------------------------------- установка
 
-def _download(tag):
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_json(path, data):
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(path + ".tmp", path)
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _download(tag, sha256=None):
     buf, total = io.BytesIO(), 0
     with _get(ZIP_URL.format(tag=tag), timeout=60) as r:
         while True:
@@ -132,6 +175,8 @@ def _download(tag):
             if total > MAX_ZIP:
                 raise ValueError("архив слишком большой")
             buf.write(chunk)
+    if sha256 and hashlib.sha256(buf.getbuffer()).hexdigest() != sha256:
+        raise ValueError("контрольная сумма архива не совпала, файлы не тронуты")
     return buf
 
 
@@ -161,12 +206,14 @@ def _plan(zf):
     return out
 
 
-def install(tag):
-    """Скачивает ZIP релиза и заменяет файлы. При сбое возвращает старые. Бросает исключение при ошибке."""
-    zf = zipfile.ZipFile(_download(tag))
+def install(tag, sha256=None):
+    """Скачивает ZIP релиза, сверяет контрольную сумму (если известна) и заменяет файлы. При сбое возвращает старые.
+    Бросает исключение при ошибке. Прежние файлы остаются в BACKUP до первого удачного запуска новой версии."""
+    old_ver = current()
+    zf = zipfile.ZipFile(_download(tag, sha256))
     plan = _plan(zf)
-    stage = os.path.join(CACHE, "update_new")
-    backup = os.path.join(CACHE, "update_old")
+    stage, backup = os.path.join(CACHE, "update_new"), BACKUP
+    _remove(PENDING)
     for d in (stage, backup):
         shutil.rmtree(d, ignore_errors=True)
     # сначала всё распаковываем в сторону: битый архив не тронет программу
@@ -175,7 +222,7 @@ def install(tag):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         with zf.open(info) as src, open(dst, "wb") as f:
             shutil.copyfileobj(src, f)
-    done = []
+    done, added = [], []
     try:
         for _, rel in plan:
             dst, new = os.path.join(ROOT, rel), os.path.join(stage, rel)
@@ -183,11 +230,15 @@ def install(tag):
                 bk = os.path.join(backup, rel)
                 os.makedirs(os.path.dirname(bk), exist_ok=True)
                 shutil.copy2(dst, bk)
+            else:
+                added.append(rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             tmp = dst + ".upd"
             shutil.copy2(new, tmp)
             os.replace(tmp, dst)
             done.append(rel)
+        _write_json(PENDING, {"tag": tag, "from": old_ver, "added": added,
+                              "replaced": [r for r in done if r not in added]})
     except Exception:
         for rel in done:  # откат
             bk, dst = os.path.join(backup, rel), os.path.join(ROOT, rel)
@@ -201,8 +252,42 @@ def install(tag):
         raise
     finally:
         shutil.rmtree(stage, ignore_errors=True)
-    shutil.rmtree(backup, ignore_errors=True)
     _log("установлена версия", tag, "файлов:", len(done))
+
+
+def pending():
+    """Обновление поставлено, но новая версия ещё не подтвердила, что запустилась."""
+    return os.path.exists(PENDING)
+
+
+def confirm():
+    """Новая версия работает: прежние файлы больше не нужны."""
+    _remove(PENDING)
+    _remove(FAILED)
+    shutil.rmtree(BACKUP, ignore_errors=True)
+    _log("новая версия запустилась:", current())
+
+
+def rollback(root):
+    """Возвращает файлы прежней версии в папку программы root. Запускается помощником из копии этого файла
+    в BACKUP (прежняя версия: новый updater.py мог быть испорчен), поэтому пути считаем от root."""
+    cache = os.path.join(root, "cache")
+    backup, plan_f = os.path.join(cache, "update_old"), os.path.join(cache, "update_pending.json")
+    plan = _read_json(plan_f)
+    if not plan:
+        return False
+    for rel in plan.get("replaced", []):
+        dst = os.path.join(root, rel)
+        shutil.copy2(os.path.join(backup, rel), dst + ".upd")
+        os.replace(dst + ".upd", dst)
+    for rel in plan.get("added", []):
+        _remove(os.path.join(root, rel))
+    _write_json(os.path.join(cache, "update_failed.json"),
+                {"version": str(plan.get("tag", "")).lstrip("v"), "restored": plan.get("from")})
+    _remove(plan_f)
+    with open(os.path.join(cache, "update_restart"), "w") as f:  # открытая страница обновится сама
+        f.write(str(time.time()))
+    return True
 
 
 def apply():
@@ -217,7 +302,7 @@ def apply():
         st = status()
         if not st["available"]:
             return None, _state["error"] or "новой версии нет"
-        install(_state["tag"])
+        install(_state["tag"], _state.get("sha256"))
         return st["latest"], None
     except Exception as e:
         _log("ошибка установки:", e)
@@ -248,11 +333,27 @@ def spawn_relaunch(cmd, args=None, hidden=True):
     if sys.platform != "win32":
         return False
     env = dict(os.environ, R_PID=str(os.getpid()), R_EXE=cmd, R_ARGS=args or "", R_DIR=ROOT,
-               R_STYLE="Hidden" if hidden else "Normal")
+               R_STYLE="Hidden" if hidden else "Normal", R_PY=sys.executable, R_PEND=PENDING, R_WAIT=str(START_WAIT),
+               R_BACK='"%s" rollback "%s"' % (os.path.join(BACKUP, "updater.py"), ROOT),
+               R_PORT=os.environ.get("PORT", "8765"))
     ps = ("Wait-Process -Id ([int]$env:R_PID) -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 800; "
           "$a=@{FilePath=$env:R_EXE;WorkingDirectory=$env:R_DIR;WindowStyle=$env:R_STYLE}; "
-          "if($env:R_ARGS){$a.ArgumentList=$env:R_ARGS}; Start-Process @a")
+          "if($env:R_ARGS){$a.ArgumentList=$env:R_ARGS}; $t0=Get-Date; Start-Process @a; "
+          # новая версия убирает R_PEND, когда запустилась; не убрала — возвращаем прежнюю
+          "$end=$t0.AddSeconds([int]$env:R_WAIT); "
+          "while((Test-Path -LiteralPath $env:R_PEND) -and (Get-Date) -lt $end){Start-Sleep -Milliseconds 500}; "
+          "if(Test-Path -LiteralPath $env:R_PEND){"
+          # зависшая новая версия держит порт: закрываем только python, запущенный после перезапуска
+          "Get-NetTCPConnection -LocalPort ([int]$env:R_PORT) -State Listen -ErrorAction SilentlyContinue | "
+          "ForEach-Object {Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue} | "
+          "Where-Object {$_.ProcessName -like 'python*' -and $_.StartTime -ge $t0} | "
+          "Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; "
+          "Start-Process -FilePath $env:R_PY -ArgumentList $env:R_BACK -WindowStyle Hidden -Wait; Start-Process @a}")
     subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], env=env,
                      creationflags=0x08000000 | 0x00000200,  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     return True
+
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "rollback":
+    sys.exit(0 if rollback(sys.argv[2]) else 1)

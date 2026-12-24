@@ -126,6 +126,9 @@ class App:
 
     def quit(self, force: bool = False) -> bool:
         logging.info("выход")
+        import updater
+        if self.srv and updater.pending():    # вышли сами сразу после обновления — это не сбой, откат не нужен
+            updater.confirm()
         if self.srv:
             threading.Thread(target=self.srv.shutdown, daemon=True).start()
         return True
