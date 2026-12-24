@@ -31,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import mylists
 import sources
 import updater
 import viewcams
@@ -200,7 +201,9 @@ class Catalog:
 
     def __init__(self):
         self.ready = threading.Event()
+        self.lock = threading.Lock()  # каталог публикуют сборка (startup) и окно «Мои списки» — по очереди
         self.snap = None
+        self.base = None  # общий каталог без своих списков из окна (mylists.py): по нему судим о сбоях источников
         self.error = None
 
     @property
@@ -223,20 +226,22 @@ class Catalog:
     def build(self):
         """Собирает каталог (первый раз или заново). При любом сбое остаётся прежний. True — версия сменилась."""
         try:
+            lists_done = MYLISTS.refresh()  # свои списки по ссылке скачиваются рядом и сборку не задерживают
             items, raw_n = self.collect()
-            old = self.snap
-            if old:
-                for k, title in (("tv", "каналов"), ("cam", "камер")):
-                    was, now = (sum(1 for it in lst if it["k"] == k) for lst in (old.items, items))
-                    if now < was * self.SHRINK:
-                        log(f"каталог не обновлён: {title} стало {now} вместо {was} — похоже на сбой источников")
-                        return False
-                items = keep_adult(old.items, items)
-            snap = Snapshot(items)
-            if old and snap.ver == old.ver:
-                log("каталог проверен: изменений нет")
-                return False
-            self.publish(snap)
+            lists_done()
+            with self.lock:
+                if self.base is not None:
+                    for k, title in (("tv", "каналов"), ("cam", "камер")):
+                        was, now = (sum(1 for it in lst if it["k"] == k) for lst in (self.base, items))
+                        if now < was * self.SHRINK:
+                            log(f"каталог не обновлён: {title} стало {now} вместо {was} — похоже на сбой источников")
+                            self.show(self.base)  # свои списки могли обновиться
+                            return False
+                    items = keep_adult(self.base, items)
+                self.base = items
+                if not self.show(items):
+                    log("каталог проверен: изменений нет")
+                    return False
             n_tv = sum(1 for it in items if it["k"] == "tv")
             n_alt = sum(len(it.get("alt", ())) for it in items)
             log(f"каталог: {n_tv} каналов и {len(items) - n_tv} камер "
@@ -252,6 +257,23 @@ class Catalog:
         finally:
             self.ready.set()
 
+    def show(self, base):
+        """Публикует общий каталог вместе со своими списками (вызывать под self.lock). False — ничего не изменилось."""
+        snap = Snapshot(add_my_lists(base, self.snap.items if self.snap else ()))
+        if self.snap and snap.ver == self.snap.ver:
+            return False
+        self.publish(snap)
+        return True
+
+    def lists_changed(self):
+        """Свой список добавлен или удалён: общий каталог не пересобираем, меняются только каналы своих списков.
+        Если каталог ещё собирается, новые списки войдут в него сами."""
+        with self.lock:
+            changed = self.base is not None and self.show(self.base)
+        if changed:
+            HEALTH.add(self.items)
+        return changed
+
     def publish(self, snap):
         """Сначала закрываем новые ссылки 18+, потом показываем каталог: открытыми они не бывают ни на миг.
         Прежние ссылки 18+ остаются закрытыми (их помнят открытые страницы), кроме ставших обычными."""
@@ -261,6 +283,63 @@ class Catalog:
         ADULT_URLS = before | adult
         self.snap, self.error = snap, None
         ADULT_URLS = (before - plain) | adult
+
+
+def add_my_lists(base, old_items):
+    """Общий каталог + каналы из окна «Мои списки». Сбой в своём списке общий каталог не задевает."""
+    recs = MYLISTS.all()
+    if not recs:
+        return base
+    try:
+        ctx, own = my_lists_context(base), []
+        for rec in recs:
+            try:
+                own += mylists.make_items(rec, MYLISTS.raws(rec), ctx, PORT)
+            except Exception as e:
+                log("свой список не прочитан:", e)
+        was = {(m, it["u"]) for it in old_items if it.get("ad") and it.get("own") for m in it["my"]}
+        return mylists.join(base, own, was)
+    except Exception as e:
+        log("свои списки не добавлены:", e)
+        return base
+
+
+def my_lists_context(base):
+    """Страны и каналы 18+ — из файлов, которые уже скачал общий каталог."""
+    def load(name):
+        try:
+            with open(os.path.join(CACHE, name), encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return []
+    countries = load("countries.json")
+    return dict(mylists.adult_marks(base),
+                name_to_code={c["name"]: c["code"] for c in countries}, code_to_name={c["code"]: c["name"] for c in countries},
+                adult_ids={c["id"] for c in load("iptv_channels.json") if c.get("is_nsfw") or "xxx" in (c.get("categories") or ())})
+
+
+def lists_info(user):
+    """Для окна «Мои списки». Без входа название и адрес списка 18+ не показываем."""
+    items = CATALOG.items
+    n, ad = collections.Counter(), collections.Counter()
+    for it in items:
+        for m in it.get("my", ()):
+            n[m] += 1
+            ad[m] += bool(it.get("ad"))
+    out = []
+    for r in MYLISTS.all():
+        hide = bool(r.get("adult")) and not user
+        url = r.get("url")
+        out.append({"id": r["id"], "name": "Список 18+" if hide else r["name"], "adult": bool(r.get("adult")),
+                    "src": "" if hide else urllib.parse.urlsplit(url).hostname if url else "файл с компьютера",
+                    "links": r.get("n", 0), "n": n[r["id"]] if items else None, "ad": ad[r["id"]],
+                    "err": MYLISTS.errors.get(r["id"], "")})
+    for lst in sources.load_extra().get("m3u") or []:
+        if isinstance(lst, dict) and lst.get("name"):
+            lid, hide = sources.manual_id(lst["name"]), bool(lst.get("adult")) and not user
+            out.append({"id": lid, "name": "Список 18+" if hide else str(lst["name"]), "adult": bool(lst.get("adult")), "manual": True,
+                        "src": "extra_sources.json", "links": n[lid], "n": n[lid] if items else None, "ad": ad[lid], "err": ""})
+    return out
 
 
 def split_urls(items):
@@ -288,6 +367,7 @@ def keep_adult(old_items, items):
     return items
 
 
+MYLISTS = mylists.MyLists()
 CATALOG = Catalog()
 
 
@@ -572,7 +652,7 @@ class CheckQueue:
         for e in entries:
             it, v, _ = e
             urls = {x["u"] for x in variants(it)} if fav else ()
-            rank = 0 if fav and not fav.isdisjoint(urls) else 1 if country and it.get("c") == country \
+            rank = 0 if fav and not fav.isdisjoint(urls) else 1 if it.get("own") or (country and it.get("c") == country) \
                 else 2 if it.get("cat") == "view" else 3
             self.buckets[rank].setdefault(urllib.parse.urlsplit(v["u"]).netloc, collections.deque()).append(e)
             self.left += 1
@@ -582,6 +662,10 @@ class CheckQueue:
             if focus != self.focus:
                 self.focus = focus
                 self._fill([e for b in self.buckets for d in b.values() for e in d])
+
+    def add(self, entries):
+        with self.lock:
+            self._fill(entries + [e for b in self.buckets for d in b.values() for e in d])
 
     def pop(self):
         """(ссылка, ворота, спокойно ли) | "wait" — все хосты заняты | None — очередь пуста."""
@@ -687,6 +771,17 @@ class Health:
             if q:
                 q.refocus(focus)
 
+    def add(self, items):
+        """Появились каналы своих списков: ещё не проверенные — в начало идущей проверки, иначе проход начнётся сразу."""
+        q = self.queue
+        if q:
+            new = [e for e in self.due([it for it in items if it.get("own")]) if not e[2]]
+            if new:
+                q.add(new)
+                with self.lock:
+                    self.total += len(new)
+        CHECK_NOW.set()  # проверка могла как раз заканчиваться: следующий проход возьмёт только непроверенное
+
     def check_net(self, least):
         """Длинная череда отказов: если это пропал интернет, возвращаем прежние отметки и прекращаем проверку,
         иначе один обрыв связи пометил бы «не отвечает» весь каталог."""
@@ -743,7 +838,7 @@ class Health:
                 head = r.read(4096)
                 if head[:2] == GZIP_MAGIC:
                     head = gunzip_partial(head)
-                if it["x"] == "hls":
+                if it["x"] in ("hls", "ts"):
                     # заглушки при блокировке: cinerama.uz → /blocked/, Ростелеком (zabava) → rtk_block.m3u8
                     ok = b"#EXTM3U" in head and not BLOCK_RE.search(r.geturl())
                     if not ok and is_mpegts(head):  # прямой поток MPEG-TS без плейлиста
@@ -869,6 +964,7 @@ class Health:
 
 
 HEALTH = Health()
+CHECK_NOW = threading.Event()  # проверить новые ссылки, не дожидаясь очередного часа
 
 
 REBUILD_AFTER = DAY + 600  # каталог — раз в сутки (с запасом, чтобы устарели все списки, а не часть)
@@ -898,11 +994,14 @@ def startup():
             if not built or catalog_due(built):
                 CATALOG.build()
                 built, checked = time.time(), 0.0  # новые ссылки проверяем сразу
+            if CHECK_NOW.is_set():
+                CHECK_NOW.clear()
+                checked = 0.0
             if CATALOG.items and time.time() - checked >= HEALTH_TICK and HEALTH.run(CATALOG.items):
                 checked = time.time()
         except Exception as e:
             log("фоновая работа:", e)
-        time.sleep(30)
+        CHECK_NOW.wait(30)
 
 
 def confirm_started():
@@ -1478,6 +1577,8 @@ class Handler(BaseHTTPRequestHandler):
             if host not in ("127.0.0.1", "localhost") or (origin and urllib.parse.urlparse(origin).hostname != host) \
                     or "application/json" not in self.headers.get("Content-Type", ""):
                 return self.send_json({"error": "запрос отклонён"}, 403)
+            if path.startswith("/api/lists/"):
+                return self.lists_post(path)
             n = int(self.headers.get("Content-Length") or 0)
             data = json.loads(self.rfile.read(min(n, 2048)) or b"{}")
             cookie = "okno_s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000"
@@ -1510,6 +1611,38 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "нет такого запроса"}, 404)
         except Exception:
             return self.send_json({"error": "некорректный запрос"}, 400)
+
+    def lists_post(self, path):
+        """Окно «Мои списки»: добавить (ссылка или файл в base64) и удалить. Проверки do_POST уже пройдены."""
+        if self.foreign_site():
+            return self.send_json({"error": "запрос отклонён"}, 403)
+        n = int(self.headers.get("Content-Length") or 0)
+        if not 0 < n <= (mylists.MAX_BODY if path == "/api/lists/add" else 2048):
+            left = min(n, 3 * mylists.MAX_BODY)  # дочитываем впустую, иначе браузер увидит обрыв, а не ответ
+            while left > 0 and (chunk := self.rfile.read(min(left, 1 << 20))):
+                left -= len(chunk)
+            return self.send_json({"error": str(mylists.too_big())}, 413)
+        data = json.loads(self.rfile.read(n))
+        out = {"ok": True}
+        try:
+            if path == "/api/lists/add":
+                raw = data.get("data")
+                rec = MYLISTS.add(str(data.get("name") or ""), str(data.get("url") or ""),
+                                  None if raw is None else str(raw), data.get("adult") is True)
+                out["id"] = rec["id"]
+                log(f"добавлен свой список, каналов: {rec['n']}")
+            elif path == "/api/lists/delete":
+                MYLISTS.delete(str(data.get("id") or ""))
+            else:
+                return self.send_json({"error": "нет такого запроса"}, 404)
+        except mylists.ListError as e:
+            return self.send_json({"error": str(e)}, 400)
+        except OSError as e:
+            log("свои списки:", e)
+            return self.send_json({"error": "Не удалось сохранить список на диск."}, 500)
+        CATALOG.lists_changed()
+        out["lists"] = lists_info(self.session_user())
+        return self.send_json(out)
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -1547,6 +1680,10 @@ class Handler(BaseHTTPRequestHandler):
                 extra = {"Set-Cookie": "okno_s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000" % self.token()} if user else None
                 return self.send_bytes(200, json.dumps({"user": user}, ensure_ascii=False).encode("utf-8"),
                                        "application/json; charset=utf-8", extra)
+            if path == "/api/lists":
+                if self.foreign_site():
+                    return self.send_bytes(403, b"forbidden", "text/plain")
+                return self.send_json({"lists": lists_info(self.session_user()), "max": mylists.MAX_BYTES})
             if path == "/api/update":
                 return self.send_json(updater.status())
             if path == "/api/health":

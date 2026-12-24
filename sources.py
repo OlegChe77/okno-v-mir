@@ -13,8 +13,10 @@
 
 Каналы 18+ (is_nsfw / категория xxx) отдаются с полем ad:1 и темой «adult»; с обычными не склеиваются.
 Поля элемента каталога: k, n, c, cn, u, x, [l, q, lb, ua, r, ad, lon, lat…],
+my — id своих списков, где есть канал, own — канал есть только в них (mylists.py),
 s — списки-источники, t — темы, alt — запасные варианты [{u, x, s, [ua, r, q]}].
 """
+import hashlib
 import json
 import os
 import re
@@ -168,6 +170,9 @@ def id_base(tvg_id):
     return (tvg_id or "").split("@", 1)[0]
 
 
+NSFW_ATTRS = {"is_nsfw", "is-nsfw", "nsfw", "adult", "censored"}
+
+
 def parse_m3u(text):
     """Сырые записи списка: {n, u, x, id, grp, tc, l, q, lb, ua, r}."""
     out, attrs, name, ua, ref = [], None, "", None, None
@@ -206,6 +211,8 @@ def parse_m3u(text):
                     it["ua"] = ua
                 if ref:
                     it["r"] = ref
+                if NSFW_ATTRS & {k.lower() for k, v in attrs.items() if v.lower() in ("1", "true", "yes")}:
+                    it["nsfw"] = 1  # учитывается только в своих списках (mylists.py)
                 out.append(it)
             attrs = None
     return out
@@ -385,10 +392,9 @@ def load_tv(cached, name_to_code, code_to_name, log=log_noop):
         except Exception as e:
             log("ТВ:", name, "не загрузился:", e)
 
-    # 8. Свои списки
-    try:
-        extra = load_extra()
-        for lst in extra.get("m3u", []):
+    # 8. Свои списки из extra_sources.json (добавленные через окно «Мои списки» — в mylists.py)
+    for lst in load_extra().get("m3u") or []:
+        try:
             n0 = len(items)
             body = cached("extra_" + re.sub(r"\W+", "_", lst["name"]) + ".m3u", lst["url"]).decode("utf-8", "replace")
             for r in parse_m3u(body):
@@ -397,9 +403,10 @@ def load_tv(cached, name_to_code, code_to_name, log=log_noop):
                 c = (lst.get("country") or "").upper() or r["tc"] or id_country(r["id"]) \
                     or name_to_code.get(r["grp"], "")
                 push(r, lst["name"], c)
+                items[-1]["my"] = [manual_id(lst["name"])]  # отбор «Мои списки»
             log(f"ТВ: {lst['name']} — {len(items) - n0}")
-    except Exception as e:
-        log("ТВ: свои списки:", e)
+        except Exception as e:
+            log("ТВ: свой список:", e)
 
     # 9. rostv.app — постоянные адреса каналов (поток beetv.kz, до 1080p); отвечают только с cookie сессии
     # сайта, её подставляет прокси (server.SESSION_SITES). После всех списков: в уже известном канале основная
@@ -443,11 +450,17 @@ def load_tv(cached, name_to_code, code_to_name, log=log_noop):
     return items
 
 
+def manual_id(name):
+    """id списка из extra_sources.json для отбора «Мои списки»."""
+    return "x" + hashlib.sha1(str(name).encode("utf-8")).hexdigest()[:11]
+
+
 def load_extra():
     """extra_sources.json: {"m3u": [{"name": "…", "url": "…", "country": "RU", "adult": true}], "cams": [{...}]}."""
     try:
         with open(os.path.join(ROOT, "extra_sources.json"), encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -580,6 +593,8 @@ def _absorb(target, it):
     if it.get("ad"):
         target["ad"] = 1
         target["t"] = ["adult"]
+    if it.get("my"):
+        target["my"] = target.get("my", []) + [m for m in it["my"] if m not in target.get("my", ())]
     for f in ("l", "q", "lb", "lat", "lon", "lc"):
         if it.get(f) and not target.get(f):
             target[f] = it[f]
